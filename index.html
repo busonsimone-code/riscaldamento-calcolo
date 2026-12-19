@@ -90,7 +90,7 @@ details.more h2{display:none}
 <h1>Dimensionamento riscaldamento</h1>
 <p class="sub">Carico termico a norma (UNI EN 12831-1), radiatori (UNI EN 442-2) e consumi (UNI/TS 11300) per il piano riscaldato. Rispondi alle domande in parole semplici: i valori tecnici li ricava l'app. Dove non sai un dato lascia «non so».</p>
 
-<div class="row no-print" id="tabs" style="margin:8px 0"><button data-view="calc" class="pri">Calcolo</button><button data-view="cald">Caldaia e ΔT</button><button data-view="posto">Sul posto</button><button data-view="rel">Relazione</button><button data-view="cons">Consumi</button><button data-view="orari">Orari</button></div>
+<div class="row no-print" id="tabs" style="margin:8px 0"><button data-view="calc" class="pri">Calcolo</button><button data-view="cald">Caldaia e ΔT</button><button data-view="tele">Telemetria</button><button data-view="posto">Sul posto</button><button data-view="rel">Relazione</button><button data-view="cons">Consumi</button><button data-view="orari">Orari</button></div>
 <div class="row no-print" style="margin:0 0 8px"><span class="note">Vista:</span><button data-ui="semplice" class="x">Semplice</button><button data-ui="avanzato" class="x">Avanzata (valori tecnici)</button></div>
 <div id="viewCalc">
 <div id="ans"></div>
@@ -146,6 +146,8 @@ details.more h2{display:none}
       <button id="exportJson">Salva dati</button>
       <button id="importBtn">Carica dati</button>
       <input type="file" id="importFile" accept="application/json" class="hide">
+      <button id="mergeBtn" title="Aggiunge le letture della caldaia e del contatore di un altro file (per esempio dal telefono) senza toccare stanze e impostazioni">Unisci letture da file</button>
+      <input type="file" id="mergeFile" accept="application/json" class="hide">
     </div>
   </div>
   <div id="rooms"></div>
@@ -161,6 +163,7 @@ details.more h2{display:none}
 <div id="viewRel" class="hide"></div>
 <div id="viewCons" class="hide"></div>
 <div id="viewOrari" class="hide"></div>
+<div id="viewTele" class="hide"></div>
 </main>
 
 <script>
@@ -651,7 +654,10 @@ function parseFasce(t){return String(t||'').split(/[,;]/).map(x=>x.trim().match(
   .map(m=>[+m[1]+(+m[2]||0)/60,+m[3]+(+m[4]||0)/60]).filter(([a,b])=>b>a&&a>=0&&b<=24)}
 const inFasce=(F,h)=>F.some(([a,b])=>h>=a&&h<b);
 // conduttanze e capacità della casa dal calcolo a norma (o tarato)
-function simModel(S){
+// modello con le dispersioni moltiplicate per kH (taratura sul contatore) e/o un'altra mandata
+const simScala=(M,o)=>Object.assign({},M,o.kH?{Hair:M.Hair*o.kH,Hmass:M.Hmass*o.kH,fix:M.fix.map(([H,T])=>[H*o.kH,T])}:{},o.Tf!=null&&isFinite(o.Tf)?{Tf:o.Tf}:{});
+function simModel(S,opz){
+  if(opz&&(opz.kH||opz.Tf!=null)){const M=simModel(S);return M&&simScala(M,opz)}
   const g=S.g,C=Object.assign(defCons(),S.cons||{}),R=sysCalc(S);if(!R.rooms.length)return null;
   const Af=R.area;let Hair=0,Hmass=0;const fix=[];
   for(const x of R.rooms){const c=x.c,r=x.r,dT=c.dTe>0?c.dTe:1;
@@ -694,8 +700,9 @@ function simRun(M,set,pres,{ac=0,cop=2.8,trace=false}={}){
       if(last){mGas[key]=gD*days;gas+=gD*days;heat+=hD*days;acEl+=aD*days;useH+=uH*days;ok19+=o19*days;sumOp+=sOp*days}}}
   return {gas,heat,acEl,op:useH>0?sumOp/useH:null,pct19:useH>0?ok19/useH*100:null,minOp,trace:tr,mGas,reach:reach==null&&!rose?null:(reach==null?99:reach)};
 }
-function simStrategie(S){
+function simStrategie(S,opz){
   const M=simModel(S);if(!M||!(M.have>0))return null;
+  const tara=opz&&opz.tara&&opz.tara.kH?opz.tara:null,Mt=tara?simScala(M,{kH:tara.kH,Tf:opz.Tf}):null;
   const O=Object.assign(defOrari(),S.orari||{}),F=parseFasce(O.fasce),Tc=num(O.Tc,20),Tmin=num(O.Tmin,12),Tnot=num(O.Tnot,16);
   if(!F.length)return {M,O,err:'Scrivi le fasce orarie, per esempio 6-8, 12-14, 18-22.'};
   const pres=h=>inFasce(F,h),Fa=F.map(([a,b])=>[Math.max(0,a-2),b]);
@@ -707,15 +714,170 @@ function simStrategie(S){
   const out=L.map(([nome,set],i)=>Object.assign({nome},simRun(M,set,pres,{trace:i<3})));
   if(num(O.ac)>0)out.push(Object.assign({nome:`I vostri orari + condizionatore ${r1(num(O.ac))} kW`},simRun(M,L[0][1],pres,{ac:num(O.ac)*1000,cop:num(O.cop,2.8),trace:true})));
   out.forEach(o=>{o.eGas=o.gas*num(O.pGas,1.3);o.eLuce=o.acEl*num(O.pLuce,0.35);o.eTot=o.eGas+o.eLuce});
-  return {M,O,F,out};
+  if(Mt){ // stessi orari con la casa tarata sul contatore: gas, comfort e giornata di gennaio
+    const gg=MESI.reduce((s,m)=>s+m[2],0),runs=L.map(([,set],i)=>simRun(Mt,set,pres,{trace:i<3}));
+    if(num(O.ac)>0)runs.push(simRun(Mt,L[0][1],pres,{ac:num(O.ac)*1000,cop:num(O.cop,2.8),trace:true}));
+    out.forEach((o,i)=>{const c=runs[i];c.gas+=(tara.extra||0)*gg;c.eGas=c.gas*num(O.pGas,1.3);c.eLuce=c.acEl*num(O.pLuce,0.35);c.eTot=c.eGas+c.eLuce;o.cal=c})}
+  return {M,Mt,tara,O,F,out};
 }
+// taratura della simulazione sul contatore: per ogni periodo tra due letture simula un mese con quella media fuori e con l'orario
+// di quel periodo, poi cerca il fattore sulle dispersioni (kH) che dà lo stesso gas per il riscaldamento (contatore − acqua calda − cucina)
+const MESE_DA_DATA=['gen','feb','mar','apr','apr','apr','ott','ott','ott','ott','nov','dic'];
+function gasRefS(S){const K=consCalc(S),C=Object.assign(defCons(),S.cons||{});return {H:K.H,phiInt:K.phiInt,etaG:K.etaG,wDay:C.acs==='si'?0.02905*K.Vw/0.80/PCI:0,kDay:num(C.cuc)/30}}
+function taraSim(S,TfDef,opz){
+  opz=opz||{};const M=opz.M||simModel(S);if(!M||!(M.have>0))return {err:'Servono stanze con radiatori.'};
+  const ref=gasRefS(S),O=Object.assign(defOrari(),S.orari||{});
+  const P=gasPeriodi(S.gas,ref,19).filter(p=>!p.err&&p.Te!=null&&p.gg>=1);
+  const gg=P.reduce((s,p)=>s+p.gg,0);
+  if(gg<7)return {err:`Per tarare servono almeno 7 giorni di letture del contatore con la temperatura fuori (ora ${r1(gg)}).`,gg};
+  const casi=P.map(p=>{const c=p.cfg||{},F=parseFasce(c.fasce||O.fasce),Tc=hasV(c.Tc)?num(c.Tc):num(O.Tc,20),Tmin=hasV(c.Tmin)?num(c.Tmin):num(O.Tmin,12);
+    const mid=new Date((p.da.getTime()+p.al.getTime())/2),key=MESE_DA_DATA[mid.getMonth()],days=(MESI.find(m=>m[0]===key)||[0,0,30])[2];
+    const Tf=hasV(c.setMax)?num(c.setMax):TfDef;
+    return {p,F,Tc,Tmin,key,days,Tf,mis:Math.max(0,p.m3g-ref.wDay-ref.kDay)}}).filter(x=>x.F.length);
+  if(!casi.length)return {err:'Nei periodi del contatore manca l\'orario: scrivilo nella scheda Orari e aggiorna le impostazioni delle letture.',gg};
+  const simCaso=(kH,x)=>{const Mx=simScala(M,{kH,Tf:x.Tf}),Mm=Object.assign({},Mx,{mesi:[[x.key,x.days,x.p.Te]]});
+    return simRun(Mm,h=>inFasce(x.F,h)?x.Tc:x.Tmin,h=>inFasce(x.F,h)).gas/x.days};
+  const ggC=casi.reduce((s,x)=>s+x.p.gg,0),mis=casi.reduce((s,x)=>s+x.mis*x.p.gg,0)/ggC;
+  const simMed=kH=>casi.reduce((s,x)=>s+simCaso(kH,x)*x.p.gg,0)/ggC;
+  const LO=0.5,HI=2.5,sLo=simMed(LO),sHi=simMed(HI),s1=simMed(1);
+  let kH,extra=0,nota=null;
+  if(mis<=sLo){kH=LO;nota='basso'}
+  else if(mis>=sHi){kH=HI;extra=mis-sHi;nota='altrove'}
+  else{let a=LO,b=HI;for(let i=0;i<18;i++){const c=(a+b)/2;if(simMed(c)<mis)a=c;else b=c}kH=(a+b)/2}
+  return {kH,extra,nota,gg:ggC,n:casi.length,mis,sim1:s1,simK:simMed(kH)+extra,incerto:ggC<14,casi:casi.map(x=>({da:x.p.da,al:x.p.al,gg:x.p.gg,Te:x.p.Te,mis:x.mis,sim:simCaso(kH,x)+extra}))};
+}
+// ---- letture: data e ora, minuti dall'accensione, regime; termometri nelle stanze; diario del contatore gas ----
+const hasV=v=>v!==''&&v!=null&&isFinite(parseFloat(v));
+const hm=m=>m>=60?`${Math.floor(m/60)} h ${String(m%60).padStart(2,'0')} min`:`${m} min`;
+const dtLoc=d=>{const p=n=>String(n).padStart(2,'0');return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`};
+const dtTxt=d=>{const p=n=>String(n).padStart(2,'0');return d?`${p(d.getDate())}/${p(d.getMonth()+1)}/${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}`:''};
+// data e ora di una lettura: campo dt (aaaa-mm-ggThh:mm) oppure il vecchio testo «17/11, 18:49» (senza anno: annoDef)
+function lettData(l,annoDef){
+  if(l&&l.dt){const d=new Date(l.dt);if(!isNaN(d))return d}
+  const m=String((l&&l.quando)||'').match(/(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\D+(\d{1,2})[:.](\d{2})/);
+  if(!m)return null;let y=m[3]?+m[3]:(annoDef||2026);if(y<100)y+=2000;
+  const d=new Date(y,+m[2]-1,+m[1],+m[4],+m[5]);return isNaN(d)?null:d}
+// letture vecchie: aggiunge dt ricavato da «quando», senza toccare altro
+function migraLetture(L){(L||[]).forEach(l=>{if(!l.dt){const d=lettData(l);if(d)l.dt=dtLoc(d)}});return L}
+// minuti dall'accensione: dal campo «acceso alle» (hh:mm) o dall'inizio della fascia dell'orario in cui cade la lettura
+function minAccensione(l,d,fasce){
+  if(!d)return null;const h=d.getHours()+d.getMinutes()/60;
+  const m=String((l&&l.acceso)||'').trim().match(/^(\d{1,2})(?:[:.](\d{2}))?$/);
+  if(m){const x=(h-(+m[1]+(+m[2]||0)/60))*60;return x>=0?Math.round(x):null}
+  if(!fasce)return null;const f=parseFasce(fasce).find(([a,b])=>h>=a&&h<b);return f?Math.round((h-f[0])*60):null}
+// impostazioni in vigore salvate con una lettura
+function cfgTesto(c){if(!c)return 'impostazioni non registrate';const v=x=>hasV(x)?r1(num(x)):'—';
+  return `${c.fasce||'orario —'} a ${v(c.Tc)} °C · max ${v(c.setMax)} · 33=${v(c.p33)} · 34=${v(c.p34)}`}
+function cfgChiave(c){return c?[c.fasce,c.Tc,c.setMax,c.p33,c.p34].map(x=>String(x??'').trim()).join('|'):'—'}
+// regime: due letture dello stesso giorno a 10-30 minuti con mandata e ritorno che cambiano al massimo di 2 °C e la modulazione di 10 punti
+function statoRegime(L){
+  const X=(L||[]).map(l=>({l,d:lettData(l),ok:hasV(l.Tm)&&hasV(l.Tr)})),out={};
+  for(const a of X){if(!a.ok){out[a.l.id]=null;continue}
+    let best=null;
+    for(const b of X){if(b===a||!b.ok||!a.d||!b.d)continue;const dm=Math.abs(b.d-a.d)/60000;
+      if(dm<10||dm>30||a.d.toDateString()!==b.d.toDateString())continue;
+      const dTm=Math.abs(num(a.l.Tm)-num(b.l.Tm)),dTr=Math.abs(num(a.l.Tr)-num(b.l.Tr)),dMod=(hasV(a.l.mod)&&hasV(b.l.mod))?Math.abs(num(a.l.mod)-num(b.l.mod)):0;
+      const c={st:(dTm<=2&&dTr<=2&&dMod<=10)?'regime':'salita',dm:Math.round(dm),dTm,dTr,dMod};
+      if(!best||(c.st==='regime'&&best.st!=='regime')||(c.st===best.st&&c.dm<best.dm))best=c}
+    if(best){out[a.l.id]={st:best.st,txt:best.st==='regime'?`A regime: con la lettura a ${best.dm} minuti di distanza mandata e ritorno cambiano di ${r1(best.dTm)} e ${r1(best.dTr)} °C.`:`Ancora in salita: con la lettura a ${best.dm} minuti di distanza la mandata cambia di ${r1(best.dTm)} °C, il ritorno di ${r1(best.dTr)} °C${best.dMod>10?`, la modulazione di ${Math.round(best.dMod)} punti`:''}.`};continue}
+    const mn=minAccensione(a.l,a.d,a.l.cfg?a.l.cfg.fasce:null);
+    out[a.l.id]=mn!=null&&mn>=120?{st:'probabile',txt:`Acceso da ${hm(mn)}: probabilmente a regime. Per esserne sicuri rifai la lettura tra 15 minuti.`}
+      :{st:'nonsi',txt:mn!=null?`Acceso da ${hm(mn)}: troppo presto, l'impianto può essere ancora in salita. Rifai la lettura dopo 2 ore dall'accensione e un'altra 15 minuti dopo.`:'Non so da quanto è acceso: scrivi «Acceso alle» oppure fai due letture a 15 minuti di distanza.'}}
+  return out}
+// termometri nelle stanze: chi resta indietro rispetto al crono in corridoio e se i radiatori bastano con quella mandata e quel freddo fuori
+function stanzeCheck(l,S,k){
+  const out=[];if(!l||!l.tStanze)return out;const Tc=hasV(l.Ti)?num(l.Ti):null,full=hasV(l.Tm)&&hasV(l.Tr)&&hasV(l.Te);
+  for(const r of S.rooms){const t=l.tStanze[r.id];if(!hasV(t))continue;const tr=num(t),nm=r.name||'Stanza';
+    const indietro=Tc!=null&&Tc-tr>1.5;let cls=indietro?'warn':'ok',txt=`${nm}: ${r1(tr)} °C`+(indietro?`, ${r1(Tc-tr)} °C sotto il crono in corridoio`:'');
+    let corto=false;
+    if(full){const c=roomCalc(r,Object.assign({},S.g,{Te:num(l.Te)}));
+      if(c.have>0){const dai=c.have*radFac(num(l.Tm),num(l.Tr),c.Ti,c.nRad),serve=(c.pT+c.pV)*(k||1);
+        txt+=`. Con ${r1(num(l.Tm))}/${r1(num(l.Tr))} i radiatori danno circa ${Math.round(dai)} W; per stare a ${r1(c.Ti)} °C con ${r1(num(l.Te))} °C fuori ne servono circa ${Math.round(serve)} W`;
+        if(dai<serve*0.95){corto=true;cls='warn';txt+=': non bastano'}}
+      else txt+='. Nessun radiatore inserito per questa stanza'}
+    if(indietro&&!corto)txt+='. I radiatori dovrebbero bastare: controlla aria, detentore e valvola';
+    out.push({cls,txt:txt+'.'})}
+  return out}
+// contatore gas: periodi tra due letture, m³ al giorno, media fuori, gradi giorno (base Tb), confronto col modello del piano di mezzo
+function gasPeriodi(G,ref,Tb){Tb=Tb??19;
+  const V=(G||[]).map(v=>({v,d:v&&v.dt?new Date(v.dt):null,m:hasV(v&&v.m3)?num(v.m3):null})).filter(x=>x.d&&!isNaN(x.d)&&x.m!=null).sort((a,b)=>a.d-b.d);
+  const out=[];
+  for(let i=1;i<V.length;i++){const a=V[i-1],b=V[i],gg=(b.d-a.d)/86400000;
+    if(gg<0.25)continue;
+    const m3=b.m-a.m;
+    if(m3<0){out.push({a:a.v,b:b.v,da:a.d,al:b.d,gg,err:'Il contatore è sceso: ricontrolla le due letture.'});continue}
+    const Te=hasV(b.v.TeMed)?num(b.v.TeMed):hasV(a.v.Te)&&hasV(b.v.Te)?(num(a.v.Te)+num(b.v.Te))/2:hasV(b.v.Te)?num(b.v.Te):hasV(a.v.Te)?num(a.v.Te):null;
+    const GG=Te==null?null:Math.max(0,Tb-Te)*gg,cfg=a.v.cfg||null;
+    let mod=null;
+    if(ref&&Te!=null){const Ts=cfg&&hasV(cfg.Tc)?num(cfg.Tc):Tb;mod=Math.max(0,ref.H*(Ts-Te)-ref.phiInt)*24/1000/ref.etaG/PCI+ref.wDay+ref.kDay}
+    out.push({a:a.v,b:b.v,da:a.d,al:b.d,gg,m3,m3g:m3/gg,Te,GG,m3GG:GG>0?m3/GG:null,cfg,key:cfgChiave(cfg),mod,rap:mod>0?(m3/gg)/mod:null})}
+  return out}
+function gasConfronto(P){const m={};
+  for(const p of P){if(p.err)continue;const x=m[p.key]||(m[p.key]={key:p.key,cfg:p.cfg,gg:0,m3:0,GG:0,m3T:0,n:0,mod:0,ggMod:0});
+    x.gg+=p.gg;x.m3+=p.m3;x.n++;if(p.GG!=null){x.GG+=p.GG;x.m3T+=p.m3}if(p.mod!=null){x.mod+=p.mod*p.gg;x.ggMod+=p.gg}}
+  return Object.values(m).map(x=>Object.assign(x,{m3g:x.gg>0?x.m3/x.gg:null,m3GG:x.GG>0?x.m3T/x.GG:null,modg:x.ggMod>0?x.mod/x.ggMod:null}))}
+// unisce letture della caldaia e del contatore da un altro file, senza doppioni e senza toccare stanze o impostazioni
+function unisciLetture(S,o){
+  const sig=l=>[l.dt||'',l.Tm,l.Tr,l.mod,l.Te].map(x=>String(x??'')).join('|'),sigG=v=>[v.dt||'',v.m3].map(x=>String(x??'')).join('|');
+  S.gas=S.gas||[];const L=migraLetture(((o&&o.cald&&o.cald.letture)||[]).map(l=>Object.assign({},l)));
+  const have=new Set(S.cald.letture.map(sig)),haveG=new Set(S.gas.map(sigG));
+  let n=0,ng=0,id=Math.max(0,...S.cald.letture.map(l=>l.id||0))+1,gid=Math.max(0,...S.gas.map(v=>v.id||0))+1;
+  for(const l of L){if(have.has(sig(l)))continue;S.cald.letture.push(Object.assign(l,{id:id++}));have.add(sig(l));n++}
+  for(const v of ((o&&o.gas)||[])){if(haveG.has(sigG(v)))continue;S.gas.push(Object.assign({},v,{id:gid++}));haveG.add(sigG(v));ng++}
+  const t=l=>{const d=lettData(l);return d?d.getTime():Infinity};
+  S.cald.letture.sort((a,b)=>t(a)-t(b));S.gas.sort((a,b)=>String(a.dt||'').localeCompare(String(b.dt||'')));
+  return {n,ng}}
+// ---- mandata che serve a regime con il freddo fuori: tutto il piano insieme (le stanze comunicano, il crono è in corridoio) ----
+// T = temperatura del crono; ogni stanza sta alla sua temperatura di progetto spostata di (T − 20)
+function pianoStanze(S){return S.rooms.map(r=>({r,c:roomCalc(r,S.g)}))}
+function pianoCarico(S,Te,T,PS){let s=0;
+  for(const x of (PS||pianoStanze(S))){const c=roomCalc(x.r,Object.assign({},S.g,{Te})),Tr=c.Ti+(T-20);s+=(c.pT+c.pV)*Math.max(0,Tr-Te)/Math.max(1,c.Ti-Te)}return s}
+function pianoResa(S,Tf,dT,T,PS){let s=0;
+  for(const x of (PS||pianoStanze(S))){if(!(x.c.have>0))continue;const Tr=x.c.Ti+(T-20);if(Tf-dT<=Tr+0.05)continue;s+=x.c.have*radFac(Tf,Tf-dT,Tr,x.c.nRad)}return s}
+// k = calore che i radiatori davano davvero ÷ carico del calcolo, dalle letture a regime con il crono a temperatura e il bruciatore acceso fisso
+function taraMandata(S,L,Tset){
+  const R=statoRegime(L),PS=pianoStanze(S),punti=[],scarti=[];
+  for(const l of (L||[])){const st=R[l.id];if(!st||st.st!=='regime')continue;
+    if(!hasV(l.Te)||!hasV(l.Tm)||!hasV(l.Tr)||!hasV(l.Ti))continue;
+    const set=l.cfg&&hasV(l.cfg.Tc)?num(l.cfg.Tc):Tset;
+    if(num(l.Ti)<set-0.3){scarti.push({l,why:'crono sotto il set'});continue}
+    if(hasV(l.mod)&&num(l.mod)<=5){scarti.push({l,why:'bruciatore al minimo (forse a scatti)'});continue}
+    const dT=num(l.Tm)-num(l.Tr),car=pianoCarico(S,num(l.Te),num(l.Ti),PS),res=pianoResa(S,num(l.Tm),dT,num(l.Ti),PS);
+    if(!(car>0)||!(res>0)||dT<=0){scarti.push({l,why:'valori non usabili'});continue}
+    const k=res/car;if(k<0.3||k>3){scarti.push({l,why:`rapporto ${r1(k)} fuori misura`});continue}
+    punti.push({l,Te:num(l.Te),Tm:num(l.Tm),Tr:num(l.Tr),dT,k})}
+  const n=punti.length;
+  return {k:n?punti.reduce((s,p)=>s+p.k,0)/n:1,n,punti,scarti,dTmed:n?punti.reduce((s,p)=>s+p.dT,0)/n:null}}
+function mandataServe(S,k,Te,T,dT,PS){
+  PS=PS||pianoStanze(S);const need=k*pianoCarico(S,Te,T,PS);if(!(need>0))return null;
+  const lo=T+dT+0.5,f=Tf=>pianoResa(S,Tf,dT,T,PS)-need;
+  if(f(lo)>=0)return lo;if(f(95)<0)return Infinity;
+  let a=lo,b=95;for(let i=0;i<30;i++){const c=(a+b)/2;if(f(c)<0)a=c;else b=c}return (a+b)/2}
+// fino a che temperatura fuori basta una certa mandata massima (null = basta sempre fino a −20; Infinity = non basta mai)
+function reggeFino(S,k,Tmax,T,dT,PS){
+  PS=PS||pianoStanze(S);const m=Te=>{const v=mandataServe(S,k,Te,T,dT,PS);return v==null?0:v};
+  if(m(-20)<=Tmax)return null;if(m(T-1)>Tmax)return Infinity;
+  let a=-20,b=T-1;for(let i=0;i<30;i++){const c=(a+b)/2;if(m(c)>Tmax)a=c;else b=c}return (a+b)/2}
+// tutto quello che serve alla card: taratura, salto usato, tabella e soglie per 65 / 70 / 73
+function tabMandata(S,par,Tset){
+  const g=S.g,PS=pianoStanze(S);if(!PS.some(x=>x.c.have>0))return null;
+  const T=Tset,tm=taraMandata(S,S.cald.letture,T);
+  let dT,dTsrc;
+  if(num(par.p33)===1&&hasV(par.p34)&&DT_PAR34[num(par.p34)]){dT=DT_PAR34[num(par.p34)];dTsrc=`par. 33 = 1, par. 34 = ${num(par.p34)}`}
+  else if(tm.dTmed){dT=tm.dTmed;dTsrc='salto medio delle letture a regime'}
+  else{dT=Math.max(3,num(g.Tm,70)-num(g.Tr,55));dTsrc='mandata e ritorno della scheda Calcolo'}
+  const setMax=hasV(par.setMax)?num(par.setMax):num(g.TfMax,70),setSrc=hasV(par.setMax)?'scheda Caldaia, impostazioni attuali':'scheda Calcolo (nella scheda Caldaia la mandata massima è vuota)';
+  const rows=[15,10,5,3,0,-3,-5,-8].map(Te=>({Te,Tf:mandataServe(S,tm.k,Te,T,dT,PS)}));
+  const lim=[setMax,...[65,70,73].filter(v=>v>setMax+0.5)].map(Tmax=>({Tmax,Te:reggeFino(S,tm.k,Tmax,T,dT,PS)}));
+  return {T,tm,dT,dTsrc,setMax,setSrc,rows,lim}}
 //#CALC-END
 
 /* ---------- stato ---------- */
 const KEY='riscaldamento-villetta-v2';
 const defG=()=>({v3:1,comune:'',anno:'',muroTipo:'',muroSp:'',muroIso:'nonso',vetro:'',telaio:'legno',sopra:'',sotto:'',impAuto:true,condensa:'si',sonda:'no',GG:'',zona:'',mode:'norma',wallType:'',wallLay:[{m:'intonaco',s:1.5},{m:'forato',s:12},{m:'aria',s:6},{m:'forato',s:8},{m:'intonaco',s:1.5}],winType:'',ceilType:'',floorType:'',ceilUg:'',floorUg:'',upType:'p2f',dnType:'p2f',sdType:'nota',esp:'normale',n50:'',dUtb:0.10,Te:-5,epoca:'nonso',H:2.7,TuAbove:12,TuBelow:12,TuSide:10,tb:10,rip:10,marg:5,Tm:55,Tr:45,expo:1.3,Tmax:80,Pi:1.0,Psv:3.0,Vkw:11,Vover:'',Lcirc:40,TfMax:70,TrMax:55,calTe:'',calTf:'',calTr:'',kFix:'',dTp:10,scIdx:1});
 const defCald=()=>({par:{p02:'',p04:'',p05:'',p06:'',p33:'',p34:'',p35:'',inerzia:'',setMin:'',setMax:'',sondaAmb:'',modAmb:'',sondaEst:'',curva:'',offset:'',isteresi:''},letture:[]});
-let lid=1;
+const defTelemetry=()=>({flowOffset:'',returnOffset:''});
+let lid=1,gid=1;
 let uid=1,rid=1;
 const newRad=(o={})=>Object.assign({id:rid++,tipo:'alu',n:10,h:600,col:3,acc:'22',len:1000,w:''},o);
 const newRoom=(o={})=>Object.assign({id:uid++,name:'Stanza',tipo:'Soggiorno',Ti:20,L:4,W:4,H:'',ext:'1L',nWin:1,winSize:1.7,nPF:0,pfSize:2.6,pfArea:'',pfU:'',comm:'',
@@ -740,6 +902,8 @@ function normalize(){const old=!(S.g&&S.g.v3);S.g=Object.assign(defG(),S.g);
       if(c.tm&&Object.keys(TM_DEF).every(k=>num(c.tm[k])===TM_DEF[k]))c.tm={}}
     g.v3=1}if(!Array.isArray(S.g.wallLay))S.g.wallLay=defG().wallLay;S.rooms.forEach(r=>{if(!Array.isArray(r.rads))r.rads=[];if(r.nPF==null)r.nPF=0;if(!(r.pfSize>0))r.pfSize=2.6;if(r.pfArea==null)r.pfArea='';if(r.pfU==null)r.pfU='';if(r.comm==null)r.comm=''});
   S.cald=Object.assign(defCald(),S.cald||{});S.cald.par=Object.assign(defCald().par,S.cald.par||{});if(!Array.isArray(S.cald.letture))S.cald.letture=[];
+  S.telemetry=Object.assign(defTelemetry(),S.telemetry||{});
+  migraLetture(S.cald.letture);if(!Array.isArray(S.gas))S.gas=[];gid=Math.max(0,...S.gas.map(v=>v.id||0))+1;
   lid=Math.max(0,...S.cald.letture.map(l=>l.id||0))+1;if(!S.view)S.view='calc';
   S.orari=Object.assign(defOrari(),S.orari||{});S.cons=Object.assign(defCons(),S.cons||{});S.cons.tm=Object.assign({},S.cons.tm||{});if(!S.ui)S.ui='semplice';S.cons.bol=Object.assign(defCons().bol,S.cons.bol||{});
   S.posto=Object.assign({cfg:'A',done:{},ck:{Te:'',setM:''}},S.posto||{});S.posto.done=S.posto.done||{};S.posto.ck=Object.assign({Te:'',setM:''},S.posto.ck||{});
@@ -962,48 +1126,100 @@ function renderOut(){
 
 /* ---------- pagina caldaia: letture e salto ΔT ---------- */
 const kTxt=k=>(Math.round(k*100)/100).toString().replace('.',',');
-function lettOut(l){
-  const d=lettura(l,caldEff(),S),g=S.g;
-  if(!d)return '<p class="note">Scrivi almeno mandata e ritorno per vedere il salto.</p>';
-  let h=`<div class="big" style="margin-top:6px"><div class="kpi"><b class="${d.cls}">${f1(d.dT)} K</b><span>salto mandata − ritorno (media dell'acqua ${f1(d.mean)} °C)</span></div>`;
-  if(d.atteso!=null)h+=`<div class="kpi"><b>${d.atteso} K</b><span>salto atteso dal par. 34 (con par. 33 = ${caldEff().par.p33})${Math.abs(d.dT-d.atteso)>5?' · lontano dal valore impostato':''}</span></div>`;
+// parametri con cui valutare una lettura: quelli salvati con la lettura, se ci sono, altrimenti quelli attuali
+function caldL(l){const p=effPar();if(l&&l.cfg)['p04','p33','p34','p35','setMax'].forEach(k=>{if(hasV(l.cfg[k]))p[k]=l.cfg[k]});return {par:p,letture:S.cald.letture}}
+// impostazioni in vigore adesso: parametri (con i «Fatto» della pagina Sul posto) e orario della pagina Orari
+function cfgOra(){const p=effPar(),O=Object.assign(defOrari(),S.orari||{});return {p04:p.p04,p33:p.p33,p34:p.p34,p35:p.p35,setMax:p.setMax,fasce:String(O.fasce||'').trim(),Tc:O.Tc,Tmin:O.Tmin}}
+const escH=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'})[c]);
+const REG_CLS={regime:'ok',salita:'warn',probabile:'note',nonsi:'warn'};
+function lettOut(l,reg){
+  const d=lettura(l,caldL(l),S),g=S.g;reg=reg===undefined?statoRegime(S.cald.letture)[l.id]:reg;
+  const okCal=!!(reg&&reg.st==='regime');
+  const st=stanzeCheck(l,S,sysCalc(S).k);
+  const stH=st.length?`<ul class="l" style="margin:6px 0 0">${st.map(x=>`<li class="${x.cls}">${escH(x.txt)}</li>`).join('')}</ul>${okCal?'':'<p class="note">Le temperature delle stanze valgono di più con l\'impianto a regime.</p>'}`:'';
+  if(!d)return '<p class="note">Scrivi almeno mandata e ritorno per vedere il salto.</p>'+stH;
+  let h=reg?`<p class="${REG_CLS[reg.st]||'note'}" style="margin:6px 0"><b>${reg.txt}</b></p>`:'';
+  h+=`<div class="big" style="margin-top:6px"><div class="kpi"><b class="${d.cls}">${f1(d.dT)} K</b><span>salto mandata − ritorno (media dell'acqua ${f1(d.mean)} °C)</span></div>`;
+  if(d.atteso!=null)h+=`<div class="kpi"><b>${d.atteso} K</b><span>salto atteso dal par. 34 (con par. 33 = ${caldL(l).par.p33})${Math.abs(d.dT-d.atteso)>5?' · lontano dal valore impostato':''}</span></div>`;
   h+=`<div class="kpi"><b>${f1(num(g.Tm)-num(g.Tr))} K</b><span>salto usato nei calcoli (${f0(num(g.Tm))}/${f0(num(g.Tr))})</span></div></div>`;
   h+=`<p class="${d.cls}" style="margin:6px 0">${d.stato}</p>`;
   if(d.Q!=null)h+=`<p class="note">Stima a occhio (modulazione ${l.mod} %, supponendo che vada da 2,5 kW al massimo del par. 04 e un rendimento del ${f0(d.eta*100)} %): potenza ceduta circa <b>${f0(d.Q)} W</b>${d.flow!=null?`, portata circa <b>${f0(d.flow)} L/h</b>`:''}.</p>`;
   const kNow=sysCalc(S).k;
-  if(d.modelLoad!=null)h+=`<p class="note">Con ${l.Te} °C fuori il modello senza taratura dà ${f0(d.modelLoad)} W a regime per tutto il piano${Math.abs(kNow-1)>0.005?` (con la taratura attuale ×${kTxt(kNow)}: ${f0(d.modelLoad*kNow)} W)`:''}${d.kSug!=null?(d.kSug>=0.3&&d.kSug<=1.6?`; la caldaia ne stava dando circa il ${f0(d.kSug*100)} %. <button class="x" data-usek="${l.id}">Usa come taratura del carico (×${kTxt(d.kSug)})</button>${S.g.mode==='tarato'?'':' (si applica scegliendo «calcolo tarato» nella scheda Calcolo)'} Vale se in quel momento le stanze erano a temperatura e la caldaia a regime.`:`; la stima della potenza ceduta dà ${f0(d.kSug*100)} % del modello: non torna, quindi non la uso per tarare. Controlla la modulazione letta, il par. 04 e che fosse a regime.`):'.'}</p>`;
-  h+=`<div class="row" style="margin-top:6px"><button class="x" data-usemr="${l.id}">Usa ${f0(l.Tm)}/${f0(l.Tr)} come mandata e ritorno nei calcoli</button>${(l.Te!==''&&l.Te!=null&&isFinite(parseFloat(l.Te)))?`<button class="x" data-usecal="${l.id}">Taratura dal giorno: ${l.Te} °C fuori, mandata ${f0(l.Tm)}, ritorno ${f0(l.Tr)}</button>`:''}</div><p class="note">La taratura dal giorno usa i radiatori inseriti: vale se in quel momento le stanze erano a temperatura e i radiatori sono quelli giusti. La taratura dal carico (sopra) usa la potenza stimata dalla modulazione: sono due strade diverse, la seconda toglie la prima.</p>`;
+  if(d.modelLoad!=null)h+=`<p class="note">Con ${l.Te} °C fuori il modello senza taratura dà ${f0(d.modelLoad)} W a regime per tutto il piano${Math.abs(kNow-1)>0.005?` (con la taratura attuale ×${kTxt(kNow)}: ${f0(d.modelLoad*kNow)} W)`:''}${d.kSug!=null?(d.kSug>=0.3&&d.kSug<=1.6?`; la caldaia ne stava dando circa il ${f0(d.kSug*100)} %. ${okCal?`<button class="x" data-usek="${l.id}">Usa come taratura del carico (×${kTxt(d.kSug)})</button>${S.g.mode==='tarato'?'':' (si applica scegliendo «calcolo tarato» nella scheda Calcolo)'} Vale se in quel momento anche le stanze erano a temperatura.`:'Per usarla come taratura serve una lettura a regime: due letture a 15 minuti di distanza quasi uguali.'}`:`; la stima della potenza ceduta dà ${f0(d.kSug*100)} % del modello: non torna, quindi non la uso per tarare. Controlla la modulazione letta, il par. 04 e che fosse a regime.`):'.'}</p>`;
+  h+=`<div class="row" style="margin-top:6px"><button class="x" data-usemr="${l.id}">Usa ${f0(l.Tm)}/${f0(l.Tr)} come mandata e ritorno nei calcoli</button>${okCal&&hasV(l.Te)?`<button class="x" data-usecal="${l.id}">Taratura dal giorno: ${l.Te} °C fuori, mandata ${f0(l.Tm)}, ritorno ${f0(l.Tr)}</button>`:''}</div><p class="note">${okCal?'La taratura dal giorno usa i radiatori inseriti: vale se in quel momento le stanze erano a temperatura e i radiatori sono quelli giusti. La taratura dal carico (sopra) usa la potenza stimata dalla modulazione: sono due strade diverse, la seconda toglie la prima.':'Le tarature compaiono solo sulle letture a regime.'}</p>`+stH;
   return h}
 function lettSum(){
-  const dts=S.cald.letture.map(l=>lettura(l,caldEff(),S)).filter(Boolean).map(d=>d.dT);
-  return dts.length?`ΔT medio ${f1(dts.reduce((a,b)=>a+b,0)/dts.length)} K su ${dts.length} ${dts.length>1?'letture':'lettura'} (da ${f1(Math.min(...dts))} a ${f1(Math.max(...dts))} K)`:'Nessuna lettura ancora.'}
-function updateLettura(id){
-  const l=S.cald.letture.find(x=>x.id==id);if(!l)return;
-  const el=document.querySelector(`[data-lout="${id}"]`);if(el)el.innerHTML=lettOut(l);
-  const d=lettura(l,caldEff(),S),s=document.querySelector(`[data-lsum="${id}"]`);if(s)s.textContent=d?`— ΔT ${f1(d.dT)} K`:'';
-  const t=document.getElementById('lsum');if(t)t.textContent=lettSum()}
+  const R=statoRegime(S.cald.letture),dts=S.cald.letture.map(l=>lettura(l,caldL(l),S)).filter(Boolean).map(d=>d.dT);
+  const nr=S.cald.letture.filter(l=>R[l.id]&&R[l.id].st==='regime').length;
+  return dts.length?`ΔT medio ${f1(dts.reduce((a,b)=>a+b,0)/dts.length)} K su ${dts.length} ${dts.length>1?'letture':'lettura'} (da ${f1(Math.min(...dts))} a ${f1(Math.max(...dts))} K), ${nr} a regime`:'Nessuna lettura ancora.'}
+// il regime dipende dalle coppie di letture: quando ne cambia una si aggiornano tutte
+function updateLettura(){
+  const R=statoRegime(S.cald.letture);
+  for(const l of S.cald.letture){const el=document.querySelector(`[data-lout="${l.id}"]`);if(el)el.innerHTML=lettOut(l,R[l.id]);
+    const d=lettura(l,caldL(l),S),s=document.querySelector(`[data-lsum="${l.id}"]`);if(s)s.textContent=(d?`— ΔT ${f1(d.dT)} K`:'')+(R[l.id]&&R[l.id].st==='regime'?' · a regime':'')}
+  const t=document.getElementById('lsum');if(t)t.textContent=lettSum();
+  const mc=document.getElementById('mandCard');if(mc)mc.innerHTML=mandataHTML()}
+/* ---------- card «Mandata massima e freddo fuori» ---------- */
+const gradi=t=>`${t<0?'−':t>0?'+':''}${Math.abs(Math.round(t))} °C`;
+function mandataSVG(M){
+  const W=520,H=210,L=36,B=30,T0=12,Rr=10,x0=-10,x1=15,y0=30,y1=90;
+  const X=v=>L+(W-L-Rr)*(v-x0)/(x1-x0),Y=v=>H-B-(H-B-T0)*(Math.min(Math.max(v,y0),y1)-y0)/(y1-y0);
+  let gr='';for(let v=y0;v<=y1;v+=10)gr+=`<line x1="${L}" x2="${W-Rr}" y1="${Y(v)}" y2="${Y(v)}" stroke="currentColor" opacity=".12"/><text x="${L-6}" y="${Y(v)+4}" text-anchor="end">${v}</text>`;
+  for(let v=x0;v<=x1;v+=5)gr+=`<text x="${X(v)}" y="${H-B+15}" text-anchor="middle">${v}</text>`;
+  gr+=`<text x="${(L+W-Rr)/2}" y="${H-2}" text-anchor="middle" opacity=".7">temperatura fuori, °C</text><text x="${L+4}" y="9" opacity=".7">mandata °C</text>`;
+  const PS=pianoStanze(S),pts=[];for(let t=x0;t<=x1;t+=1){const v=mandataServe(S,M.tm.k,t,M.T,M.dT,PS);if(v!=null&&isFinite(v))pts.push([t,v])}
+  const line=pts.length>1?`<polyline points="${pts.map(([t,v])=>X(t).toFixed(1)+','+Y(v).toFixed(1)).join(' ')}" fill="none" stroke="var(--acc)" stroke-width="2.2"/>`:'';
+  const max=`<line x1="${L}" x2="${W-Rr}" y1="${Y(M.setMax)}" y2="${Y(M.setMax)}" stroke="#4a7fd4" stroke-dasharray="6 4" stroke-width="1.6"/><text x="${W-Rr-4}" y="${Y(M.setMax)-5}" text-anchor="end" fill="#4a7fd4">mandata massima ${f0(M.setMax)}</text>`;
+  const dots=M.tm.punti.map(p=>`<circle cx="${X(Math.min(Math.max(p.Te,x0),x1)).toFixed(1)}" cy="${Y(p.Tm).toFixed(1)}" r="5" fill="var(--ok)" stroke="var(--card)" stroke-width="1.5"><title>${escH(p.l.quando||'')}: ${r1(p.Te)} °C fuori, mandata ${r1(p.Tm)}</title></circle>`).join('');
+  return `<svg viewBox="0 0 ${W} ${H}" width="100%" style="max-width:600px;color:var(--ink);font-size:11px">${gr}${line}${max}${dots}</svg>
+   <div class="note"><span style="color:var(--acc)">━</span> mandata che serve a regime · <span style="color:#4a7fd4">╌</span> mandata massima impostata${M.tm.n?' · <span style="color:var(--ok)">●</span> letture a regime':''}</div>`}
+function mandataHTML(){
+  const O=Object.assign(defOrari(),S.orari||{}),T=num(O.Tc,20),M=tabMandata(S,effPar(),T);
+  if(!M)return '<h2>Mandata massima e freddo fuori</h2><p class="note">Servono stanze con i radiatori inseriti.</p>';
+  const fino=te=>te==null?'anche con −20 °C fuori':te===Infinity?'nemmeno con il clima mite':`fino a circa ${gradi(te)} fuori`;
+  const [cur,...alt]=M.lim;
+  let frase=`Con la mandata massima a <b>${f0(cur.Tmax)} °C</b> il piano sta a ${r1(T)} °C a regime <b>${fino(cur.Te)}</b>.`;
+  const altOk=alt.filter(a=>a.Te!==Infinity);
+  if(cur.Te!=null&&altOk.length)frase+=` Quando fuori va più giù, porta la mandata massima a ${altOk.map(a=>`<b>${f0(a.Tmax)} °C</b> (basta ${fino(a.Te)})`).join(' o ')}.`;
+  const tar=M.tm.n?`<p class="ok" style="margin:6px 0">Tarato su ${M.tm.n} ${M.tm.n>1?'letture':'lettura'} a regime: la casa vera chiede circa il ${f0(M.tm.k*100)} % del calcolo.</p>`
+    :`<p class="warn" style="margin:6px 0">Non ancora tarato: per ora usa solo il calcolo della scheda Calcolo. Servono letture a regime (due a 15 minuti) con il crono arrivato a ${r1(T)} °C, la temperatura fuori scritta e il bruciatore acceso fisso.</p>`;
+  const sc=M.tm.scarti.length?`<p class="note">Letture a regime non usate: ${M.tm.scarti.map(s=>`${escH(s.l.quando||'')} (${s.why})`).join('; ')}.</p>`:'';
+  const rows=M.rows.map(r=>{const v=r.Tf,st=v==null?['ok','non serve scaldare']:v===Infinity?['bad','oltre 95 °C']:v<=M.setMax-2?['ok','sì']:v<=M.setMax?['warn','al limite']:['bad','no'];
+    return `<tr><td>${gradi(r.Te)}</td><td>${v==null?'—':v===Infinity?'oltre 95':f0(v)}</td><td class="${st[0]}">${st[1]}</td></tr>`}).join('');
+  return `<h2>Mandata massima e freddo fuori</h2>
+   <p>${frase}</p>${tar}${sc}
+   ${mandataSVG(M)}
+   <div class="tw"><table class="st" style="max-width:420px"><tr><th>Fuori</th><th>Mandata che serve °C</th><th>Basta ${f0(M.setMax)} °C?</th></tr>${rows}</table></div>
+   <p class="note">Vale a regime, con il crono a ${r1(T)} °C (scheda «Orari») e un salto di ${f0(M.dT)} K (${M.dTsrc}); mandata massima dalla ${M.setSrc}. È calcolato su tutto il piano insieme, perché le stanze comunicano e il crono è in corridoio: una stanza con il radiatore piccolo (per esempio il bagno) può restare indietro anche quando il piano regge, lo dicono i termometri nelle letture. La ripresa al mattino dopo la notte chiede qualche grado in più: il tempo di ripresa lo dà la scheda «Orari».</p>`}
 function renderCald(){
   const P=S.cald.par,L=S.cald.letture;
   const pf=(label,key,ph)=>`<label>${label}<input type="number" step="any" data-cs="${key}" value="${P[key]??''}" placeholder="${ph}"></label>`;
   const sf=(label,key)=>`<label>${label}<select data-cs="${key}">${optsS([['','—'],['SI','SI'],['NO','NO']],P[key])}</select></label>`;
   const lf=(label,key,v)=>`<label>${label}<input type="number" step="any" data-lk="${key}" value="${v??''}"></label>`;
   const kf=num(S.g.kFix)>0?`<p class="warn">Il calcolo sta usando la taratura da una lettura: carico ×${kTxt(num(S.g.kFix))}. <button class="x" data-nok="1">Togli</button></p>`:'';
-  const items=L.map(l=>{const d=lettura(l,caldEff(),S);
-    return `<details class="room" data-lid="${l.id}" open><summary>${l.quando||'Lettura '+l.id} <span class="note" data-lsum="${l.id}">${d?'— ΔT '+f1(d.dT)+' K':''}</span></summary>
+  const RG=statoRegime(L);
+  const items=L.map(l=>{const d=lettura(l,caldL(l),S),dd=lettData(l),ts=l.tStanze||{};
+    const stanze=S.rooms.map(r=>`<label>${escH(r.name||'Stanza')} (°C)<input type="number" step="0.1" data-lst="${r.id}" value="${ts[r.id]??''}"></label>`).join('');
+    return `<details class="room" data-lid="${l.id}" open><summary>${dd?dtTxt(dd):escH(l.quando)||'Lettura '+l.id} <span class="note" data-lsum="${l.id}">${d?'— ΔT '+f1(d.dT)+' K':''}${RG[l.id]&&RG[l.id].st==='regime'?' · a regime':''}</span></summary>
+    <p class="note" style="margin:6px 0 0">Impostazioni: <b>${escH(cfgTesto(l.cfg))}</b> <button class="x" data-lcfg="${l.id}">Aggiorna impostazioni</button></p>
     <div class="grid" style="margin-top:8px">
-     <label>Quando (data e ora)<input type="text" data-lk="quando" value="${l.quando||''}"></label>
+     <label>Data e ora<input type="datetime-local" data-lk="dt" value="${l.dt||(dd?dtLoc(dd):'')}"></label>
+     <label>Acceso alle (se diverso dall'orario)<input type="text" inputmode="numeric" data-lk="acceso" value="${escH(l.acceso)}" placeholder="es. 17:30"></label>
      ${lf('Temperatura esterna (°C)','Te',l.Te)}${lf('Temperatura ambiente sull\'RC21, in corridoio (°C)','Ti',l.Ti)}${lf('Set mandata (°C)','setM',l.setM)}
      ${lf('Temperatura mandata (°C)','Tm',l.Tm)}${lf('Temperatura ritorno (°C)','Tr',l.Tr)}${lf('Modulazione potenza (%)','mod',l.mod)}
-     ${lf('Pressione impianto (bar)','press',l.press)}${lf('Temperatura fumi (°C)','fumi',l.fumi)}
-     <label>Nota (pompa, valvole, stanze…)<input type="text" data-lk="nota" value="${l.nota||''}"></label>
+     ${lf('Pressione impianto (bar)','press',l.press)}
+     <label>Nota (pompa, valvole, stanze…)<input type="text" data-lk="nota" value="${escH(l.nota)}"></label>
     </div>
-    <div data-lout="${l.id}">${lettOut(l)}</div>
-    <div class="row" style="margin-top:8px"><button class="x" data-dell="${l.id}">Elimina lettura</button></div></details>`}).join('');
+    <details class="more" style="margin:8px 0"><summary>Termometro nelle stanze (facoltativo)</summary><p class="note">Se hai un termometro, scrivi la temperatura di ogni stanza: l'app dice quale resta indietro rispetto al crono in corridoio e se i suoi radiatori bastano.</p><div class="grid">${stanze||'<p class="note">Nessuna stanza inserita.</p>'}</div></details>
+    <details class="more" style="margin:8px 0"><summary>Altro</summary><div class="grid">${lf('Temperatura fumi (°C), solo da analisi di combustione','fumi',l.fumi)}</div></details>
+    <div data-lout="${l.id}">${lettOut(l,RG[l.id])}</div>
+    <div class="row" style="margin-top:8px"><button class="pri" data-addl2="${l.id}">+ Lettura uguale tra 15 min</button><button class="x" data-dell="${l.id}">Elimina lettura</button></div></details>`}).join('');
   document.getElementById('viewCald').innerHTML=`
   <div class="card"><div class="row" style="justify-content:space-between"><h2 style="margin:0">Letture della caldaia e salto ΔT</h2><button class="pri" data-addl="1">+ Lettura</button></div>
-   <p class="note">Sul comando remoto: Menu → Informazioni → Riscaldamento. Leggi mandata, ritorno, modulazione e pressione a regime, dopo 30-60 minuti con il bruciatore acceso e i radiatori caldi: nei primi minuti il salto è sempre grande. La temperatura esterna è quella del display (se c'è la sonda) o di un termometro. L'unica temperatura ambiente misurata è quella del cronotermostato RC21 in corridoio: dice quando spegnere la caldaia, non quanto sono calde le singole stanze (se una stanza è fredda e il corridoio è a set, i radiatori di quella stanza sono troppo piccoli o chiusi).</p>
+   <p class="note">Sul comando remoto: Menu → Informazioni → Riscaldamento. <b>Come fare una lettura buona:</b> almeno 2 ore dopo l'accensione scrivi mandata, ritorno, modulazione e temperatura fuori, poi dopo 15 minuti premi «+ Lettura uguale tra 15 min» e riscrivi i valori: se sono quasi uguali l'app segna la lettura «a regime» e solo quelle servono per tarare il calcolo. Ogni lettura si salva da sola le impostazioni in vigore (parametri della scheda qui sotto e orario della scheda «Orari»): se le cambi, aggiornale prima di scrivere. La temperatura esterna è quella del display (se c'è la sonda) o di un termometro. L'unica temperatura ambiente misurata è quella del cronotermostato RC21 in corridoio: dice quando spegnere la caldaia, non quanto sono calde le singole stanze (se una stanza è fredda e il corridoio è a set, i radiatori di quella stanza sono troppo piccoli o chiusi).</p>
    <p><b id="lsum">${lettSum()}</b></p>${kf}
    ${items||'<p class="note">Premi «+ Lettura» e scrivi i valori che leggi.</p>'}</div>
+  <div class="card" id="mandCard">${mandataHTML()}</div>
   <div class="card"><h2>Impostazioni attuali (annotale prima di cambiarle)</h2>
    <p class="note">I valori in grigio sono quelli di fabbrica. Servono per confrontare il salto letto con quello impostato.</p>
    <h3 style="font-size:13px;color:var(--mut);margin:8px 0 4px">Caldaia, menu tecnico</h3>
@@ -1036,8 +1252,8 @@ function postoCheck(){
   const cls=Math.abs(diff)<=3?'ok':'warn';
   return `<p>Con curva ${String(fit.best.curva).replace('.',',')} e offset ${fit.best.off>0?'+':''}${fit.best.off}, a ${f0(num(ck.Te))} °C fuori il tetto della mandata è circa <b>${f0(cap)} °C</b>; leggi ${f0(num(ck.setM))} °C: scarto <b class="${cls}">${diff>0?'+':''}${f1(diff)} °C</b>.</p><p class="note">${Math.abs(diff)<=3?'Entro ±3 °C: la curva è come calcolata.':'Se la modulazione ambiente era attiva e la stanza vicina al set, il Set mandata può essere più basso del tetto: ripeti con una stanza fredda (la caldaia chiede il massimo) o con la modulazione ambiente disattivata per qualche minuto. Se lo scarto resta, correggi l\'offset di circa '+(diff>0?'−':'+')+f0(Math.abs(diff))+' °C.'}</p>`}
 function postoConsHTML(){
-  const last=[...S.cald.letture].reverse().find(l=>lettura(l,caldEff(),S));
-  return last?consigli(last,caldEff(),S).map(c=>`<li class="${c.cls}">${c.txt}</li>`).join(''):'<li class="note">Nessuna lettura ancora: inseriscila nella scheda «Caldaia e ΔT».</li>'}
+  const last=[...S.cald.letture].reverse().find(l=>lettura(l,caldL(l),S));
+  return last?consigli(last,caldL(last),S).map(c=>`<li class="${c.cls}">${c.txt}</li>`).join(''):'<li class="note">Nessuna lettura ancora: inseriscila nella scheda «Caldaia e ΔT».</li>'}
 // aggiorna contatori e consigli senza ridisegnare la pagina (così non perdi la posizione sul telefono)
 function postoRefresh(){
   let tot=0,fatti=0;
@@ -1144,6 +1360,60 @@ function renderRel(){
    ${dati}${rooms}${sum}
    <div class="card"><h2>Dati da rilevare</h2><p class="note">Il calcolo vale quanto i dati: ecco cosa è ancora stimato.</p><ul class="l">${miss.map(t=>`<li>${t}</li>`).join('')}</ul></div>`}
 /* ---------- pagina «Consumi»: stagione mese per mese (UNI/TS 11300-1 e -2) e confronto con le bollette ---------- */
+/* ---------- diario del contatore gas: m³ al giorno, gradi giorno e confronto tra impostazioni ---------- */
+const GAS_TB=19; // base dei gradi giorno del diario: la temperatura che tenete in casa
+function gasRef(){const K=consCalc(S),C=S.cons;return {H:K.H,phiInt:K.phiInt,etaG:K.etaG,wDay:C.acs==='si'?0.02905*K.Vw/0.80/PCI:0,kDay:num(C.cuc)/30}}
+const GAS_COL=['var(--acc)','#4a7fd4','var(--ok)','var(--bad)','var(--warn)'];
+function gasSVG(P,G,ref){
+  const pts=P.filter(p=>!p.err&&p.Te!=null);if(!pts.length)return '';
+  const W=560,H=250,L=40,B=32,T=24,Rr=12;
+  const x0=Math.floor(Math.min(...pts.map(p=>p.Te),0)-1),x1=Math.ceil(Math.max(...pts.map(p=>p.Te),12)+1);
+  const modAt=Te=>Math.max(0,ref.H*(GAS_TB-Te)-ref.phiInt)*24/1000/ref.etaG/PCI+ref.wDay+ref.kDay;
+  const top=Math.max(...pts.map(p=>p.m3g),modAt(x0),1)*1.1,st=top>40?10:top>16?5:top>8?2:1,y1=Math.ceil(top/st)*st;
+  const X=v=>L+(W-L-Rr)*(v-x0)/(x1-x0),Y=v=>H-B-(H-B-T)*v/y1;
+  let gr='';
+  for(let v=0;v<=y1;v+=st)gr+=`<line x1="${L}" x2="${W-Rr}" y1="${Y(v)}" y2="${Y(v)}" stroke="currentColor" opacity=".12"/><text x="${L-6}" y="${Y(v)+4}" text-anchor="end">${v}</text>`;
+  for(let v=Math.ceil(x0/2)*2;v<=x1;v+=2)gr+=`<text x="${X(v)}" y="${H-B+15}" text-anchor="middle">${v}</text>`;
+  gr+=`<text x="${(L+W-Rr)/2}" y="${H-2}" text-anchor="middle" opacity=".7">temperatura media fuori, °C</text><text x="${L-6}" y="11" text-anchor="start" opacity=".7">m³ al giorno</text>`;
+  gr+=`<line x1="${X(x0)}" y1="${Y(modAt(x0))}" x2="${X(x1)}" y2="${Y(modAt(x1))}" stroke="currentColor" stroke-dasharray="5 4" opacity=".55"/>`;
+  const ix=k=>Math.max(0,G.findIndex(g=>g.key===k));
+  const dots=pts.map(p=>`<circle cx="${X(p.Te).toFixed(1)}" cy="${Y(p.m3g).toFixed(1)}" r="5.5" fill="${GAS_COL[ix(p.key)%GAS_COL.length]}" stroke="var(--card)" stroke-width="1.5"><title>${dtTxt(p.da)} → ${dtTxt(p.al)}: ${f1(p.m3g)} m³/giorno con ${f1(p.Te)} °C fuori</title></circle>`).join('');
+  const leg=G.map((g,i)=>`<span style="display:inline-flex;align-items:center;gap:6px;margin:2px 14px 2px 0"><span style="width:10px;height:10px;border-radius:50%;background:${GAS_COL[i%GAS_COL.length]};display:inline-block"></span>${escH(cfgTesto(g.cfg))}</span>`).join('')
+    +`<span style="display:inline-flex;align-items:center;gap:6px;margin:2px 0"><span style="width:16px;border-top:2px dashed currentColor;opacity:.55;display:inline-block"></span>modello: piano di mezzo a ${GAS_TB} °C giorno e notte</span>`;
+  return `<svg viewBox="0 0 ${W} ${H}" width="100%" style="max-width:640px;color:var(--ink);font-size:11px">${gr}${dots}</svg><div class="note">${leg}</div>`}
+function gasRisultati(){
+  const ref=gasRef(),P=gasPeriodi(S.gas,ref,GAS_TB),G=gasConfronto(P),ok=P.filter(p=>!p.err);
+  if(!P.length)return `<p class="note">Servono almeno due letture del contatore, a qualche giorno di distanza.</p>`;
+  const rows=P.map(p=>p.err?`<tr><td style="text-align:left">${dtTxt(p.da)} → ${dtTxt(p.al)}</td><td colspan="8" class="bad" style="text-align:left">${p.err}</td></tr>`
+    :`<tr><td style="text-align:left">${dtTxt(p.da).slice(0,10)} → ${dtTxt(p.al).slice(0,10)}</td><td>${f1(p.gg)}</td><td>${f1(p.m3)}</td><td><b>${f1(p.m3g)}</b></td><td>${p.Te==null?'—':f1(p.Te)}</td><td>${p.m3GG==null?'—':f2x(p.m3GG)}</td><td>${p.mod==null?'—':f1(p.mod)}</td><td>${p.rap==null?'—':f0(p.rap*100)+' %'}</td><td style="text-align:left;white-space:normal;min-width:150px;font-size:12.5px">${escH(cfgTesto(p.cfg))}</td></tr>`).join('');
+  const cmp=G.map((g,i)=>`<tr><td style="text-align:left;white-space:normal;min-width:180px"><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:${GAS_COL[i%GAS_COL.length]};margin-right:6px"></span>${escH(cfgTesto(g.cfg))}</td><td>${f1(g.gg)}</td><td><b>${f1(g.m3g)}</b></td><td><b>${g.m3GG==null?'—':f2x(g.m3GG)}</b></td><td>${g.modg==null?'—':f1(g.modg)}</td><td>${g.modg?f0(g.m3g/g.modg*100)+' %':'—'}</td></tr>`).join('');
+  let msg='';
+  const cg=G.filter(g=>g.m3GG!=null);
+  if(cg.length>=2){const s=[...cg].sort((a,b)=>a.m3GG-b.m3GG),lo=s[0],hi=s[s.length-1],pc=(1-lo.m3GG/hi.m3GG)*100;
+    msg=`<p>A parità di freddo, «${escH(cfgTesto(lo.cfg))}» consuma circa il <b>${f0(pc)} % in meno</b> di «${escH(cfgTesto(hi.cfg))}».</p>`+(Math.min(lo.gg,hi.gg)<7?'<p class="warn">Uno dei due ha meno di 7 giorni di letture: il confronto è ancora incerto.</p>':'')}
+  else if(cg.length===1)msg='<p class="note">Per confrontare due orari o due impostazioni servono letture del contatore con tutte e due: quando cambi qualcosa, scrivi una lettura del contatore lo stesso giorno.</p>';
+  const tot=ok.reduce((a,p)=>({m3:a.m3+p.m3,gg:a.gg+p.gg}),{m3:0,gg:0});
+  return `${msg}
+   <div class="tw"><table class="st"><tr><th>Impostazioni</th><th>Giorni</th><th>m³ al giorno</th><th>m³ per grado giorno</th><th>Modello m³/giorno</th><th>Contatore ÷ modello</th></tr>${cmp}</table></div>
+   ${gasSVG(P,G,ref)}
+   <h3 style="font-size:14px;margin:12px 0 4px">Periodo per periodo</h3>
+   <div class="tw"><table class="st"><tr><th>Periodo</th><th>Giorni</th><th>m³</th><th>m³ al giorno</th><th>Media fuori °C</th><th>m³ per grado giorno</th><th>Modello m³/giorno</th><th>Contatore ÷ modello</th><th>Impostazioni</th></tr>${rows}
+    <tr><td style="text-align:left"><b>Totale</b></td><td>${f1(tot.gg)}</td><td><b>${f1(tot.m3)}</b></td><td>${tot.gg>0?f1(tot.m3/tot.gg):'—'}</td><td colspan="5"></td></tr></table></div>
+   <p class="note">«m³ per grado giorno» divide il gas per (${GAS_TB} − media fuori) × giorni: toglie l'effetto delle settimane più fredde o più miti, quindi è il numero giusto per confrontare due orari. «Modello» è il gas che servirebbe per tenere a ${GAS_TB} °C (o alla temperatura dell'orario) giorno e notte le stanze inserite nel calcolo${S.cons.acs==='si'?', più acqua calda':''}${num(S.cons.cuc)>0?' e cucina':''}: è un riferimento, non una previsione. Con le fasce il contatore può stare sotto; se sta molto sopra, il gas va anche altrove (altri piani o radiatori, tubi in locali freddi, acqua calda di più persone).</p>`}
+function gasHTML(){
+  const list=[...S.gas].sort((a,b)=>String(b.dt||'').localeCompare(String(a.dt||'')));
+  const it=v=>{const a=k=>`data-gk="${k}" data-gid="${v.id}"`;
+    return `<div style="border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:8px 0"><div class="grid">
+     <label>Data e ora<input type="datetime-local" ${a('dt')} value="${escH(v.dt)}"></label>
+     <label>Contatore (m³)<input type="number" step="0.001" inputmode="decimal" ${a('m3')} value="${v.m3??''}"></label>
+     <label>Temperatura fuori adesso (°C)<input type="number" step="0.1" ${a('Te')} value="${v.Te??''}"></label>
+     <label>Media fuori dall'ultima lettura (°C), se la sai<input type="number" step="0.1" ${a('TeMed')} value="${v.TeMed??''}"></label>
+     <label class="wide">Nota<input type="text" ${a('nota')} value="${escH(v.nota)}"></label></div>
+     <p class="note" style="margin:6px 0 0">Impostazioni da qui in poi: <b>${escH(cfgTesto(v.cfg))}</b> <button class="x" data-gcfg="${v.id}">Aggiorna impostazioni</button> <button class="x" data-delgas="${v.id}">Elimina</button></p></div>`};
+  return `<div class="card"><div class="row" style="justify-content:space-between"><h2 style="margin:0">Contatore del gas</h2><button class="pri" data-addgas="1">+ Lettura contatore</button></div>
+   <p class="note">È il dato vero più utile: a ogni visita leggi i m³ sul contatore (tutte le cifre nere, anche i decimali rossi) e scrivi la temperatura fuori. L'app calcola i m³ al giorno tra una lettura e l'altra e li confronta tra orari e impostazioni diverse. Ogni lettura si ricorda le impostazioni in vigore da quel momento (parametri della scheda «Caldaia e ΔT» e orario della scheda «Orari»): quando cambi qualcosa, aggiorna prima l'app, poi scrivi la lettura del contatore.</p>
+   ${list.map(it).join('')||'<p class="note">Nessuna lettura del contatore: premi «+ Lettura contatore».</p>'}
+   <div id="gasRes" style="margin-top:10px">${gasRisultati()}</div></div>`}
 function renderCons(){
   const C=S.cons,K=consCalc(S),g=S.g,R=sysCalc(S);
   const inp=(k,lab,step,ph)=>`<label>${lab}<input type="number" step="${step}" data-cn="${k}" value="${C[k]??''}"${ph?` placeholder="${ph}"`:''}></label>`;
@@ -1161,7 +1431,7 @@ function renderCons(){
      ${r<0.8?'<li class="warn">Le bollette sono più basse del calcolo: la casa reale disperde meno dei dati tipici (muri, finestre, locali vicini) o state più freddi di 20 °C.</li>':''}
      ${r>=0.8&&rc<=1.15?'<li class="ok">Calcolo e bollette sono vicini: i dati della casa sono plausibili.</li>':''}
      ${C.bolV!=='vere'?'<li class="note">Controlla in bolletta se i consumi sono «effettivi» (letti) o «stimati»: solo quelli letti valgono per il confronto.</li>':''}</ul></div>`}
-  document.getElementById('viewCons').innerHTML=`<div class="card"><h2>Consumi della stagione</h2>
+  document.getElementById('viewCons').innerHTML=`${gasHTML()}<div class="card"><h2>Consumi della stagione</h2>
    <p class="note">Fabbisogno di calore mese per mese secondo UNI/TS 11300-1 (dispersioni del calcolo a norma alla temperatura media del mese, meno apporti interni e solari utilizzati), poi gas con i rendimenti dell'impianto secondo UNI/TS 11300-2. Stagione e medie mensili dal comune (zona ${K.clima.z}, ${f0(K.clima.GG)} gradi giorno). Le ore di accensione vengono dalle fasce della pagina «Orari» (${f0(K.ore)} al giorno). ${R.norma?'':'Attenzione: il calcolo è «tarato», quindi le dispersioni sono corrette con il funzionamento reale. '}Valori tipici dove mancano i dati: è una stima per confrontarsi con le bollette.</p>
    <div class="grid" style="margin-top:8px">
     ${sel('acs','Acqua calda sullo stesso contatore',[['si','sì'],['no','no']])}${inp('cuc','Cucina a gas (m³ al mese)',0.5)}
@@ -1194,16 +1464,29 @@ function orariSVG(list,F){
   const lines=list.map((o,i)=>`<path d="${o.trace.map((p,j)=>(j?'L':'M')+X(p[0]).toFixed(1)+' '+Y(p[2]).toFixed(1)).join(' ')}" fill="none" stroke="${cols[i%cols.length]}" stroke-width="2.2"/>`).join('');
   const leg=list.map((o,i)=>`<span style="display:inline-flex;align-items:center;gap:5px;margin-right:12px"><span style="width:14px;height:3px;background:${cols[i%cols.length]};display:inline-block"></span>${o.nome}</span>`).join('');
   return `<svg viewBox="0 0 ${W} ${H}" width="100%" style="max-width:640px;color:var(--ink)">${gr}${lines}</svg><div class="note">${leg}</div>`}
+function taraHTML(TA,X){
+  if(!TA)return '';
+  if(TA.err)return `<p class="note">Taratura sul contatore: ${TA.err} Per ora i risultati sono quelli del solo calcolo.</p>`;
+  let h=`<p class="${TA.incerto?'warn':'ok'}" style="margin:6px 0">Tarato sul contatore: la casa vera disperde <b>×${kTxt(TA.kH)}</b> rispetto al calcolo, su ${f0(TA.gg)} giorni di letture (${TA.n} ${TA.n>1?'periodi':'periodo'})${TA.incerto?'; ancora incerto, servono almeno 14 giorni':''}. Le colonne tarate usano la mandata massima di ${f0(X.Mt.Tf)} °C.</p>`;
+  if(TA.nota==='basso')h+='<p class="warn">Il contatore sta sotto anche con le dispersioni dimezzate: ricontrolla le letture del contatore e le voci acqua calda e cucina nella scheda Consumi.</p>';
+  const tm=taraMandata(S,S.cald.letture,num(Object.assign(defOrari(),S.orari||{}).Tc,20));
+  if(tm.n&&TA.nota!=='altrove'&&(TA.kH/tm.k>1.3||tm.k/TA.kH>1.3))h+=`<p class="warn">Le letture a regime della caldaia dicono che la casa chiede circa ×${kTxt(tm.k)} del calcolo, il contatore ×${kTxt(TA.kH)}: ${TA.kH>tm.k?'parte del gas del contatore probabilmente va altrove (altri locali, tubi, acqua calda) e la taratura sul contatore lo conta come dispersione della casa':'il contatore dice meno delle letture: ricontrolla acqua calda, cucina e le letture del contatore'}.</p>`;
+  if(TA.nota==='altrove')h+=`<p class="warn">Anche con le dispersioni ×2,5 la simulazione resta sotto il contatore: circa ${f1(TA.extra)} m³ al giorno vanno altrove (altri locali, tubi in locali freddi, più acqua calda). Li ho aggiunti fissi nelle colonne tarate.</p>`;
+  h+=`<details class="more" style="margin:6px 0"><summary>Periodi del contatore usati</summary><div class="tw"><table class="st"><tr><th>Periodo</th><th>Giorni</th><th>Media fuori °C</th><th>Riscaldamento misurato m³/giorno</th><th>Simulazione tarata m³/giorno</th></tr>${TA.casi.map(c=>`<tr><td style="text-align:left">${dtTxt(c.da).slice(0,10)} → ${dtTxt(c.al).slice(0,10)}</td><td>${f1(c.gg)}</td><td>${f1(c.Te)}</td><td>${f1(c.mis)}</td><td>${f1(c.sim)}</td></tr>`).join('')}</table></div><p class="note">«Riscaldamento misurato» è il contatore meno acqua calda e cucina della scheda Consumi. Ogni periodo è simulato con l'orario e la mandata massima salvati con la lettura del contatore.</p></details>`;
+  return h}
 function renderOrari(){
-  const O=Object.assign(defOrari(),S.orari||{}),X=simStrategie(S);
+  const O=Object.assign(defOrari(),S.orari||{}),par=effPar(),TfNow=hasV(par.setMax)?num(par.setMax):undefined;
+  const M0=simModel(S),TA=M0&&M0.have>0?taraSim(S,TfNow??M0.Tf,{M:M0}):null;
+  const X=simStrategie(S,TA&&TA.kH?{tara:TA,Tf:TfNow}:null);
   const inp=(k,lab,step,type)=>`<label>${lab}<input type="${type||'number'}" ${type?'':`step="${step}"`} data-or="${k}" value="${O[k]??''}"></label>`;
   let res='';
   if(!X)res='<div class="card"><p class="note">Servono stanze con radiatori per simulare.</p></div>';
   else if(X.err)res=`<div class="card"><p class="warn">${X.err}</p></div>`;
-  else{const best=X.out.reduce((a,o)=>(o.pct19>=80&&(!a||o.eTot<a.eTot))?o:a,null),base=X.out[0];
-    const rows=X.out.map(o=>`<tr${o===best?' style="background:var(--soft)"':''}><td style="text-align:left;white-space:normal">${o.nome}${o===best?' <b class="ok">← il più economico sopra l\'80 %</b>':''}</td><td>${f0(o.gas)}</td><td><b>${f0(o.eTot)}</b>${o.eLuce>0?`<br><span class="note">di cui luce ${f0(o.eLuce)}</span>`:''}</td><td>${o===base?'—':(o.eTot>=base.eTot?'+':'−')+f0(Math.abs(o.eTot-base.eTot))}</td><td><b class="${o.op>=19?'ok':o.op>=18?'warn':'bad'}">${f1(o.op)}</b></td><td>${f0(o.pct19)} %</td><td>${f1(o.minOp)}</td><td>${o.reach==null?'—':(o.reach>12?'non ci arriva':f1(o.reach)+' h')}</td></tr>`).join('');
-    const tr=X.out.filter(o=>o.trace);
-    res=`<div class="card"><h2>Risultati della stagione</h2><div class="tw"><table class="st"><tr><th>Orario</th><th>Gas m³</th><th>Spesa €</th><th>Rispetto ai vostri orari €</th><th>Percepita quando ci siete °C</th><th>Tempo sopra 19 °C</th><th>Minimo percepito in gennaio °C</th><th>Ore per arrivare a 19 °C (gennaio)</th></tr>${rows}</table></div>
+  else{const V=o=>o.cal||o,cal=!!X.tara; // con la taratura sul contatore spesa e comfort vengono dalla casa tarata
+    const best=X.out.reduce((a,o)=>(V(o).pct19>=80&&(!a||V(o).eTot<V(a).eTot))?o:a,null),base=X.out[0];
+    const rows=X.out.map(o=>{const v=V(o);return `<tr${o===best?' style="background:var(--soft)"':''}><td style="text-align:left;white-space:normal">${o.nome}${o===best?' <b class="ok">← il più economico sopra l\'80 %</b>':''}</td><td>${f0(o.gas)}</td>${cal?`<td><b>${f0(v.gas)}</b></td><td>${f0(o.eTot)}</td>`:''}<td><b>${f0(v.eTot)}</b>${v.eLuce>0?`<br><span class="note">di cui luce ${f0(v.eLuce)}</span>`:''}</td><td>${o===base?'—':(v.eTot>=V(base).eTot?'+':'−')+f0(Math.abs(v.eTot-V(base).eTot))}</td><td><b class="${v.op>=19?'ok':v.op>=18?'warn':'bad'}">${f1(v.op)}</b></td><td>${f0(v.pct19)} %</td><td>${f1(v.minOp)}</td><td>${v.reach==null?'—':(v.reach>12?'non ci arriva':f1(v.reach)+' h')}</td></tr>`}).join('');
+    const tr=X.out.filter(o=>o.trace).map(o=>o.cal&&o.cal.trace?Object.assign({},o,{trace:o.cal.trace}):o);
+    res=`<div class="card"><h2>Risultati della stagione</h2>${taraHTML(TA,X)}<div class="tw"><table class="st"><tr><th>Orario</th><th>Gas m³${cal?' (calcolo)':''}</th>${cal?'<th>Gas m³ tarato sul contatore</th><th>Spesa € (calcolo)</th><th>Spesa € tarata</th>':'<th>Spesa €</th>'}<th>Rispetto ai vostri orari €</th><th>Percepita quando ci siete °C</th><th>Tempo sopra 19 °C</th><th>Minimo percepito in gennaio °C</th><th>Ore per arrivare a 19 °C (gennaio)</th></tr>${rows}</table></div>
      <p class="note">«Percepita» è la media tra aria e muri: è quella che senti addosso. Le colonne sul comfort contano solo le ore delle vostre fasce, quando siete in casa.</p>
      ${(()=>{const C=S.cons,u=base.mGas,K=consCalc(S),righe=K.months.map(({key:k,name:nm})=>{const b=C.bol[k];const extra=K.months.find(m=>m.key===k);const tot=u[k]+(extra?extra.gasW+extra.gasK:0);return `<tr><td style="text-align:left">${nm}</td><td>${f0(u[k])}</td><td>${f0(tot)}</td><td>${b===''||b==null?'—':f0(num(b))}</td></tr>`}).join('');return `<h3 style="font-size:14px;margin:12px 0 4px">I vostri orari mese per mese</h3><div class="tw"><table class="st"><tr><th>Mese</th><th>Riscaldamento m³</th><th>Con acqua calda e cucina m³</th><th>Bolletta m³</th></tr>${righe}</table></div><p class="note">Le bollette si scrivono nella pagina «Consumi».</p>`})()}</div>
      <div class="card"><h2>Una giornata di gennaio</h2>${orariSVG(tr,X.F)}<p class="note">Temperatura percepita ora per ora in una giornata di gennaio. Le bande colorate sono le vostre fasce.</p></div>`}
@@ -1219,11 +1502,59 @@ function renderOrari(){
    </div>
    <p class="note" style="margin-top:6px">Mandata ${f0(X&&X.M?X.M.Tf:num(S.g.Tm))} °C con salto ${f0(X&&X.M?X.M.dT:num(S.g.dTp))} K (scheda «Calcolo»), caldaia fino a ${f1(X&&X.M?X.M.Pb/1000:0)} kW (par. 04). Medie mensili dal comune, rendimenti automatici; fuori, durante il giorno, ±3 °C attorno alla media.</p></div>
    ${res}`}
+let telemetryLatest=null,telemetryTimer=null;
+const teleNum=(v,d=1)=>v!=null&&v!==''&&Number.isFinite(Number(v))?Number(v).toFixed(d).replace('.',','):'—';
+const teleEsc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function teleTime(v){const d=new Date(v);return Number.isNaN(d.getTime())?teleEsc(v):d.toLocaleString('it-IT')}
+function teleCell(r,k,d=1){return r&&r[k]!=null?teleNum(r[k],d):'—'}
+function teleAge(r){if(!r)return null;const t=Date.parse(r.timestamp_utc);return Number.isFinite(t)?Math.max(0,(Date.now()-t)/60000):null}
+function telemetryMarkup(reading,readings,error=''){
+  const age=teleAge(reading),fresh=age!=null&&age<=3;
+  const fo=S.telemetry.flowOffset,ro=S.telemetry.returnOffset;
+  const calibrated=fo!==''&&fo!=null&&ro!==''&&ro!=null&&Number.isFinite(Number(fo))&&Number.isFinite(Number(ro));
+  const flowCalc=reading&&reading.flow_c!=null&&calibrated?Number(reading.flow_c)+Number(fo):null;
+  const returnCalc=reading&&reading.return_c!=null&&calibrated?Number(reading.return_c)+Number(ro):null;
+  const state=error?`<p class="warn">${teleEsc(error)}</p>`:!reading?'<p class="note">Nessun campione ricevuto. Avvia il servizio locale e collega la centralina alla rete Wi-Fi.</p>':`<p class="${fresh?'ok':'warn'}">Ultimo campione: ${teleTime(reading.timestamp_utc)}${age!=null?` · ${age<1?'meno di un minuto fa':Math.round(age)+' min fa'}`:''}${fresh?'':' · dato non aggiornato'}</p>`;
+  const q=reading&&reading.quality||{};
+  const rows=(readings||[]).slice().reverse().map(r=>`<tr><td>${teleTime(r.timestamp_utc)}</td><td>${teleCell(r,'flow_c')}</td><td>${teleCell(r,'return_c')}</td><td>${teleCell(r,'delta_t_c')}</td><td>${teleCell(r,'room_c')}</td><td>${teleCell(r,'outdoor_c')}</td></tr>`).join('');
+  const canImport=reading&&calibrated&&reading.flow_c!=null&&reading.return_c!=null&&Number.isFinite(Number(reading.flow_c))&&Number.isFinite(Number(reading.return_c));
+  return `<div class="card"><div class="row" style="justify-content:space-between"><h2 style="margin:0">Telemetria della caldaia</h2><button data-tele-refresh="1">Aggiorna</button></div>
+   <p class="note">Letture dalle sonde esterne sui tubi e dai sensori ambiente. La centralina non invia comandi alla caldaia. La modulazione, la pressione e gli allarmi rimangono vuoti finché non sono disponibili da un'interfaccia supportata.</p>${state}
+   ${reading?`<div class="big"><div class="kpi"><b>${teleCell(reading,'flow_c')} °C</b><span>superficie mandata · qualità ${teleEsc(q.flow||'—')}${calibrated?` · corretta: ${teleNum(flowCalc)} °C`:' · da tarare'}</span></div><div class="kpi"><b>${teleCell(reading,'return_c')} °C</b><span>superficie ritorno · qualità ${teleEsc(q.return||'—')}${calibrated?` · corretta: ${teleNum(returnCalc)} °C`:' · da tarare'}</span></div><div class="kpi"><b>${teleCell(reading,'delta_t_c')} K</b><span>salto superficiale mandata − ritorno</span></div><div class="kpi"><b>${teleCell(reading,'room_c')} °C</b><span>ambiente · qualità ${teleEsc(q.room||'—')}</span></div><div class="kpi"><b>${teleCell(reading,'outdoor_c')} °C</b><span>esterna · qualità ${teleEsc(q.outdoor||'—')}</span></div></div>
+   <p class="note">Centralina ${teleEsc(reading.device_id||'—')}. Le sonde sui tubi misurano la superficie, non l'acqua. Con impianto a regime confrontale con il display della caldaia e inserisci gli scarti sotto.</p>`:''}
+   <div class="grid"><label>Correzione mandata (°C)<input type="number" step="0.1" data-toff="flowOffset" value="${S.telemetry.flowOffset??''}" placeholder="lettura caldaia − sonda"></label><label>Correzione ritorno (°C)<input type="number" step="0.1" data-toff="returnOffset" value="${S.telemetry.returnOffset??''}" placeholder="lettura caldaia − sonda"></label></div>
+   <p class="note">Fai il confronto dopo almeno 30 minuti di funzionamento stabile. Correzione = temperatura letta sulla caldaia meno temperatura della sonda sul tubo. Senza entrambe le correzioni il trasferimento al calcolo resta disattivato.</p>
+   <div class="row"><button class="pri" data-import-telemetry="1" ${canImport?'':'disabled'}>Aggiungi ultima lettura corretta al calcolo</button></div></div>
+   <div class="card"><h2>Campioni recenti</h2>${rows?`<div style="overflow:auto"><table><thead><tr><th>Ora</th><th>Mandata °C</th><th>Ritorno °C</th><th>ΔT K</th><th>Ambiente °C</th><th>Esterna °C</th></tr></thead><tbody>${rows}</tbody></table></div>`:'<p class="note">Lo storico comparirà quando arrivano i primi campioni.</p>'}</div>`}
+async function refreshTelemetry(){
+  const box=document.getElementById('viewTele');if(!box)return;
+  try{
+    const [lr,hr]=await Promise.all([fetch('/api/telemetry/latest',{cache:'no-store'}),fetch('/api/telemetry?limit=30',{cache:'no-store'})]);
+    if(!lr.ok||!hr.ok)throw new Error('Il servizio locale non risponde correttamente.');
+    const latest=await lr.json(),history=await hr.json();telemetryLatest=latest.reading||null;
+    box.innerHTML=telemetryMarkup(telemetryLatest,history.readings||[]);
+  }catch(e){telemetryLatest=null;box.innerHTML=telemetryMarkup(null,[],`Servizio telemetria non raggiungibile. Apri questa pagina dal servizio locale (porta 8787). ${e&&e.message?e.message:''}`)}
+}
+function renderTele(){
+  const box=document.getElementById('viewTele');if(!box)return;
+  if(telemetryTimer)clearInterval(telemetryTimer);
+  box.innerHTML='<div class="card"><h2>Telemetria</h2><p class="note">Caricamento…</p></div>';
+  refreshTelemetry();telemetryTimer=setInterval(()=>{if(S.view==='tele')refreshTelemetry()},30000);
+}
+function importTelemetry(){
+  const r=telemetryLatest,fo=S.telemetry.flowOffset,ro=S.telemetry.returnOffset;
+  if(!r||fo==null||fo===''||ro==null||ro===''||!Number.isFinite(Number(fo))||!Number.isFinite(Number(ro))||r.flow_c==null||r.return_c==null||!Number.isFinite(Number(r.flow_c))||!Number.isFinite(Number(r.return_c)))return;
+  if(S.cald.letture.some(l=>l.sourceTimestamp===r.timestamp_utc)){setView('cald');return}
+  const date=new Date(r.timestamp_utc);
+  const flow=Number(r.flow_c)+Number(fo),ret=Number(r.return_c)+Number(ro);
+  S.cald.letture.push({id:lid++,quando:Number.isNaN(date.getTime())?r.timestamp_utc:date.toLocaleString('it-IT',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'}),Te:r.outdoor_c??'',Ti:r.room_c??'',setM:'',Tm:flow,Tr:ret,mod:r.modulation_pct??'',press:r.pressure_bar??'',fumi:'',nota:`Lettura da sonde a contatto, corretta con scarti mandata ${teleNum(fo)} °C e ritorno ${teleNum(ro)} °C.`,sourceTimestamp:r.timestamp_utc});
+  save();setView('cald');
+}
 function setUI(){document.body.classList.toggle('adv',S.ui==='avanzato');document.querySelectorAll('[data-ui]').forEach(b=>b.classList.toggle('pri',b.dataset.ui===(S.ui==='avanzato'?'avanzato':'semplice')))}
 function setView(v){
-  S.view=v;[['calc','viewCalc'],['cald','viewCald'],['posto','viewPosto'],['rel','viewRel'],['cons','viewCons'],['orari','viewOrari']].forEach(([k,id])=>{const el=document.getElementById(id);if(el)el.classList.toggle('hide',v!==k)});
+  S.view=v;[['calc','viewCalc'],['cald','viewCald'],['posto','viewPosto'],['rel','viewRel'],['cons','viewCons'],['orari','viewOrari'],['tele','viewTele']].forEach(([k,id])=>{const el=document.getElementById(id);if(el)el.classList.toggle('hide',v!==k)});
   document.querySelectorAll('#tabs button').forEach(b=>b.classList.toggle('pri',b.dataset.view===v));
-  if(v==='cald')renderCald();if(v==='posto')renderPosto();if(v==='rel')renderRel();if(v==='cons')renderCons();if(v==='orari')renderOrari();save()}
+  if(v==='cald')renderCald();if(v==='tele')renderTele();if(v==='posto')renderPosto();if(v==='rel')renderRel();if(v==='cons')renderCons();if(v==='orari')renderOrari();save()}
 
 /* ---------- eventi ---------- */
 document.addEventListener('input',e=>{
@@ -1237,10 +1568,14 @@ document.addEventListener('input',e=>{
   if(t.dataset.pcfg){S.posto.cfg=t.value;S.g.sonda=t.value==='B'?'si':'no';save();renderPosto();return}
   if(t.dataset.pck){S.posto.ck[t.dataset.pck]=t.value===''?'':parseFloat(t.value);save();const el=document.getElementById('pcheck');if(el)el.innerHTML=postoCheck();return}
   if(t.dataset.cs){S.cald.par[t.dataset.cs]=(t.tagName==='SELECT')?t.value:(t.value===''?'':parseFloat(t.value));save();
-    S.cald.letture.forEach(l=>updateLettura(l.id));if(S.view==='posto')postoRefresh();return}
+    updateLettura();if(S.view==='posto')postoRefresh();return}
   if(t.dataset.lk){const box=t.closest('[data-lid]');const l=box&&S.cald.letture.find(x=>x.id==box.dataset.lid);
-    if(l){l[t.dataset.lk]=(t.type==='number')?(t.value===''?'':parseFloat(t.value)):t.value;save();updateLettura(l.id);
-      if(t.dataset.lk==='quando')box.querySelector('summary').firstChild.textContent=(t.value||'Lettura '+l.id)+' '}return}
+    if(l){l[t.dataset.lk]=(t.type==='number')?(t.value===''?'':parseFloat(t.value)):t.value;
+      if(t.dataset.lk==='dt'){const d=lettData(l);l.quando=d?dtTxt(d):'';box.querySelector('summary').firstChild.textContent=(l.quando||'Lettura '+l.id)+' '}
+      save();updateLettura()}return}
+  if(t.dataset.lst){const box=t.closest('[data-lid]');const l=box&&S.cald.letture.find(x=>x.id==box.dataset.lid);
+    if(l){l.tStanze=l.tStanze||{};l.tStanze[t.dataset.lst]=t.value===''?'':parseFloat(t.value);save();updateLettura()}return}
+  if(t.dataset.gk){const v=S.gas.find(x=>x.id==t.dataset.gid);if(v){v[t.dataset.gk]=(t.type==='number')?(t.value===''?'':parseFloat(t.value)):t.value;save()}return}
   if(t.dataset.g){const k=t.dataset.g;S.g[k]=(t.tagName==='INPUT'&&t.type==='number')?(t.value===''?'':parseFloat(t.value)):t.value;
     if(k==='impAuto')S.g.impAuto=t.value!=='0';
     if(['Tm','Tr','dTp','TrMax'].includes(k)){S.g.impAuto=false;const ia=document.querySelector('select[data-g="impAuto"]');if(ia)ia.value='0'}
@@ -1262,19 +1597,29 @@ document.addEventListener('input',e=>{
       document.querySelectorAll('select[data-k="comm"] option').forEach(o=>{if(o.value==String(r.id))o.textContent=t.value||'Stanza'})}
     renderOut()}
 });
-document.addEventListener('change',e=>{const t=e.target;if(!t.dataset||t.tagName!=='INPUT')return;if(t.dataset.or)renderOrari();else if(t.dataset.cn||t.dataset.tm||t.dataset.bol)renderCons()});
+document.addEventListener('change',e=>{const t=e.target;if(!t.dataset||t.tagName!=='INPUT')return;if(t.dataset.toff){S.telemetry[t.dataset.toff]=t.value===''?'':parseFloat(t.value);save();refreshTelemetry();return}if(t.dataset.gk){const el=document.getElementById('gasRes');if(el)el.innerHTML=gasRisultati();return}if(t.dataset.or)renderOrari();else if(t.dataset.cn||t.dataset.tm||t.dataset.bol)renderCons()});
 document.addEventListener('click',e=>{
   const b=e.target.closest('button');if(!b)return;
   if(b.dataset.ui){S.ui=b.dataset.ui;setUI();save();return}
   if(b.dataset.view){setView(b.dataset.view);return}
+  if(b.dataset.teleRefresh){refreshTelemetry();return}
+  if(b.dataset.importTelemetry){importTelemetry();return}
   if(b.dataset.addlay){S.g.wallLay=S.g.wallLay||[];S.g.wallLay.push({m:'intonaco',s:1.5});renderStr();renderOut();return}
   if(b.dataset.dellay!=null&&b.dataset.dellay!==''){S.g.wallLay.splice(+b.dataset.dellay,1);renderStr();renderOut();return}
   if(b.dataset.usecp){const p=condPlan(S,sysCalc(S));if(p&&!p.fail){S.g.dTp=p.best.dT;S.g.Tm=p.best.Tf;S.g.Tr=p.best.Tr;save();renderG();renderOut();if(S.view==='posto')renderPosto()}return}
   if(b.dataset.goto){const el=document.getElementById(b.dataset.goto);if(el)el.scrollIntoView({behavior:'smooth',block:'start'});return}
   if(b.dataset.pexp){document.getElementById('exportJson').click();return}
-  if(b.dataset.addl){S.cald.letture.push({id:lid++,quando:new Date().toLocaleString('it-IT',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}),Te:'',Ti:'',setM:'',Tm:'',Tr:'',mod:'',press:'',fumi:'',nota:''});save();renderCald();return}
+  if(b.dataset.addl){const d=new Date();S.cald.letture.push({id:lid++,dt:dtLoc(d),quando:dtTxt(d),acceso:'',Te:'',Ti:'',setM:'',Tm:'',Tr:'',mod:'',press:'',fumi:'',nota:'',cfg:cfgOra()});save();renderCald();return}
+  if(b.dataset.addl2){const o=S.cald.letture.find(x=>x.id==b.dataset.addl2);if(o){const d0=lettData(o),now=new Date(),gap=d0?(now-d0)/60000:null;
+    const d=(gap!=null&&(gap<5||gap>60))?new Date(d0.getTime()+15*60000):now; // sul posto l'ora attuale, se la scrivi dopo +15 minuti dalla prima
+    S.cald.letture.push({id:lid++,dt:dtLoc(d),quando:dtTxt(d),acceso:o.acceso||'',Te:o.Te,Ti:'',setM:'',Tm:'',Tr:'',mod:'',press:'',fumi:'',nota:'',cfg:o.cfg?JSON.parse(JSON.stringify(o.cfg)):cfgOra()});save();renderCald();
+    const box=document.querySelector(`[data-lid="${lid-1}"]`);if(box)box.scrollIntoView({behavior:'smooth',block:'start'})}return}
+  if(b.dataset.lcfg){const l=S.cald.letture.find(x=>x.id==b.dataset.lcfg);if(l){l.cfg=cfgOra();save();renderCald()}return}
+  if(b.dataset.addgas){const d=new Date();S.gas.push({id:gid++,dt:dtLoc(d),m3:'',Te:'',TeMed:'',nota:'',cfg:cfgOra()});save();renderCons();return}
+  if(b.dataset.delgas){if(confirm('Eliminare questa lettura del contatore?')){S.gas=S.gas.filter(v=>v.id!=b.dataset.delgas);save();renderCons()}return}
+  if(b.dataset.gcfg){const v=S.gas.find(x=>x.id==b.dataset.gcfg);if(v){v.cfg=cfgOra();save();renderCons()}return}
   if(b.dataset.dell){S.cald.letture=S.cald.letture.filter(l=>l.id!=b.dataset.dell);save();renderCald();return}
-  if(b.dataset.usek){const l=S.cald.letture.find(x=>x.id==b.dataset.usek),d=l&&lettura(l,caldEff(),S);if(d&&d.kSug){S.g.kFix=Math.round(d.kSug*100)/100;save();renderOut();renderCald()}return}
+  if(b.dataset.usek){const l=S.cald.letture.find(x=>x.id==b.dataset.usek),d=l&&lettura(l,caldL(l),S);if(d&&d.kSug){S.g.kFix=Math.round(d.kSug*100)/100;save();renderOut();renderCald()}return}
   if(b.dataset.nok){S.g.kFix='';save();renderOut();renderCald();return}
   if(b.dataset.usemr){const l=S.cald.letture.find(x=>x.id==b.dataset.usemr);if(l&&l.Tm!==''&&l.Tr!==''){S.g.Tm=num(l.Tm);S.g.Tr=num(l.Tr);save();renderG();renderOut();renderCald()}return}
   if(b.dataset.usecal){const l=S.cald.letture.find(x=>x.id==b.dataset.usecal);if(l&&l.Te!==''&&l.Tm!==''&&l.Tr!==''){S.g.calTe=num(l.Te);S.g.calTf=num(l.Tm);S.g.calTr=num(l.Tr);S.g.kFix='';save();renderG();renderOut();renderCald()}return}
@@ -1288,6 +1633,12 @@ document.getElementById('addRoom').onclick=()=>{S.rooms.push(newRoom({name:'Stan
 document.getElementById('clearAll').onclick=()=>{if(confirm('Cancellare tutte le stanze?')){S.rooms=[];renderRooms();renderOut()}};
 document.getElementById('exportJson').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(S,null,1)],{type:'application/json'}));a.download='riscaldamento-villetta.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)};
 document.getElementById('importBtn').onclick=()=>document.getElementById('importFile').click();
+document.getElementById('mergeBtn').onclick=()=>document.getElementById('mergeFile').click();
+document.getElementById('mergeFile').onchange=ev=>{const f=ev.target.files[0];if(!f)return;const rd=new FileReader();
+  rd.onload=()=>{try{const o=JSON.parse(rd.result);if(!o||!(o.cald||o.gas)){alert('Nel file non ci sono letture.');return}
+    const r=unisciLetture(S,o);lid=Math.max(0,...S.cald.letture.map(l=>l.id||0))+1;gid=Math.max(0,...S.gas.map(v=>v.id||0))+1;save();
+    alert(`Letture aggiunte: caldaia ${r.n}, contatore ${r.ng}. Quelle già presenti sono state lasciate come sono.`);if(S.view==='cald')renderCald();if(S.view==='cons')renderCons()}catch(e){alert('File non valido')}
+  ev.target.value=''};rd.readAsText(f)};
 document.getElementById('importFile').onchange=ev=>{const f=ev.target.files[0];if(!f)return;const rd=new FileReader();rd.onload=()=>{try{const o=JSON.parse(rd.result);if(o.g&&Array.isArray(o.rooms)){S=o;normalize();renderG();renderRooms();renderOut();setView(S.view)}else alert('File non valido')}catch(e){alert('File non valido')}};rd.readAsText(f)};
 setUI();renderG();renderRooms();renderOut();setView(S.view||'calc');
 </script>
