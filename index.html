@@ -816,10 +816,20 @@ function gasConfronto(P){const m={};
   for(const p of P){if(p.err)continue;const x=m[p.key]||(m[p.key]={key:p.key,cfg:p.cfg,gg:0,m3:0,GG:0,m3T:0,n:0,mod:0,ggMod:0});
     x.gg+=p.gg;x.m3+=p.m3;x.n++;if(p.GG!=null){x.GG+=p.GG;x.m3T+=p.m3}if(p.mod!=null){x.mod+=p.mod*p.gg;x.ggMod+=p.gg}}
   return Object.values(m).map(x=>Object.assign(x,{m3g:x.gg>0?x.m3/x.gg:null,m3GG:x.GG>0?x.m3T/x.GG:null,modg:x.ggMod>0?x.mod/x.ggMod:null}))}
+// pulizia di quello che arriva da un file: solo i campi conosciuti, numeri come numeri, testi come testi, data e ora nel formato giusto
+const pulNum=v=>hasV(v)?parseFloat(v):'',pulTxt=v=>String(v??'').slice(0,300),pulDt=v=>/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(String(v||''))?String(v):'';
+function pulCfg(c){if(!c||typeof c!=='object')return null;const o={fasce:String(c.fasce??'').slice(0,80)};for(const k of ['p04','p33','p34','p35','setMax','Tc','Tmin'])o[k]=pulNum(c[k]);return o}
+function pulLettura(l){l=l&&typeof l==='object'?l:{};const o={dt:pulDt(l.dt),cfg:pulCfg(l.cfg)};
+  for(const k of ['Te','Ti','setM','Tm','Tr','mod','press','fumi'])o[k]=pulNum(l[k]);
+  for(const k of ['quando','nota','acceso','sourceTimestamp'])if(l[k]!=null)o[k]=pulTxt(l[k]);
+  if(l.tStanze&&typeof l.tStanze==='object'){o.tStanze={};for(const k in l.tStanze)if(/^\d+$/.test(k))o.tStanze[k]=pulNum(l.tStanze[k])}
+  return o}
+function pulGas(v){v=v&&typeof v==='object'?v:{};return {dt:pulDt(v.dt),m3:pulNum(v.m3),Te:pulNum(v.Te),TeMed:pulNum(v.TeMed),nota:pulTxt(v.nota),cfg:pulCfg(v.cfg)}}
 // unisce letture della caldaia e del contatore da un altro file, senza doppioni e senza toccare stanze o impostazioni
 function unisciLetture(S,o){
   const sig=l=>[l.dt||'',l.Tm,l.Tr,l.mod,l.Te].map(x=>String(x??'')).join('|'),sigG=v=>[v.dt||'',v.m3].map(x=>String(x??'')).join('|');
-  S.gas=S.gas||[];const L=migraLetture(((o&&o.cald&&o.cald.letture)||[]).map(l=>Object.assign({},l)));
+  S.gas=S.gas||[];const L=migraLetture(((o&&o.cald&&Array.isArray(o.cald.letture)&&o.cald.letture)||[]).map(pulLettura));
+  o=Object.assign({},o,{gas:((o&&Array.isArray(o.gas)&&o.gas)||[]).map(pulGas).filter(v=>v.dt)});
   const have=new Set(S.cald.letture.map(sig)),haveG=new Set(S.gas.map(sigG));
   let n=0,ng=0,id=Math.max(0,...S.cald.letture.map(l=>l.id||0))+1,gid=Math.max(0,...S.gas.map(v=>v.id||0))+1;
   for(const l of L){if(have.has(sig(l)))continue;S.cald.letture.push(Object.assign(l,{id:id++}));have.add(sig(l));n++}
@@ -1195,15 +1205,15 @@ function renderCald(){
   const P=S.cald.par,L=S.cald.letture;
   const pf=(label,key,ph)=>`<label>${label}<input type="number" step="any" data-cs="${key}" value="${P[key]??''}" placeholder="${ph}"></label>`;
   const sf=(label,key)=>`<label>${label}<select data-cs="${key}">${optsS([['','—'],['SI','SI'],['NO','NO']],P[key])}</select></label>`;
-  const lf=(label,key,v)=>`<label>${label}<input type="number" step="any" data-lk="${key}" value="${v??''}"></label>`;
+  const lf=(label,key,v)=>`<label>${label}<input type="number" step="any" data-lk="${key}" value="${escH(v)}"></label>`;
   const kf=num(S.g.kFix)>0?`<p class="warn">Il calcolo sta usando la taratura da una lettura: carico ×${kTxt(num(S.g.kFix))}. <button class="x" data-nok="1">Togli</button></p>`:'';
   const RG=statoRegime(L);
   const items=L.map(l=>{const d=lettura(l,caldL(l),S),dd=lettData(l),ts=l.tStanze||{};
-    const stanze=S.rooms.map(r=>`<label>${escH(r.name||'Stanza')} (°C)<input type="number" step="0.1" data-lst="${r.id}" value="${ts[r.id]??''}"></label>`).join('');
+    const stanze=S.rooms.map(r=>`<label>${escH(r.name||'Stanza')} (°C)<input type="number" step="0.1" data-lst="${escH(r.id)}" value="${escH(ts[r.id])}"></label>`).join('');
     return `<details class="room" data-lid="${l.id}" open><summary>${dd?dtTxt(dd):escH(l.quando)||'Lettura '+l.id} <span class="note" data-lsum="${l.id}">${d?'— ΔT '+f1(d.dT)+' K':''}${RG[l.id]&&RG[l.id].st==='regime'?' · a regime':''}</span></summary>
     <p class="note" style="margin:6px 0 0">Impostazioni: <b>${escH(cfgTesto(l.cfg))}</b> <button class="x" data-lcfg="${l.id}">Aggiorna impostazioni</button></p>
     <div class="grid" style="margin-top:8px">
-     <label>Data e ora<input type="datetime-local" data-lk="dt" value="${l.dt||(dd?dtLoc(dd):'')}"></label>
+     <label>Data e ora<input type="datetime-local" data-lk="dt" value="${escH(l.dt||(dd?dtLoc(dd):''))}"></label>
      <label>Acceso alle (se diverso dall'orario)<input type="text" inputmode="numeric" data-lk="acceso" value="${escH(l.acceso)}" placeholder="es. 17:30"></label>
      ${lf('Temperatura esterna (°C)','Te',l.Te)}${lf('Temperatura ambiente sull\'RC21, in corridoio (°C)','Ti',l.Ti)}${lf('Set mandata (°C)','setM',l.setM)}
      ${lf('Temperatura mandata (°C)','Tm',l.Tm)}${lf('Temperatura ritorno (°C)','Tr',l.Tr)}${lf('Modulazione potenza (%)','mod',l.mod)}
@@ -1405,9 +1415,9 @@ function gasHTML(){
   const it=v=>{const a=k=>`data-gk="${k}" data-gid="${v.id}"`;
     return `<div style="border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:8px 0"><div class="grid">
      <label>Data e ora<input type="datetime-local" ${a('dt')} value="${escH(v.dt)}"></label>
-     <label>Contatore (m³)<input type="number" step="0.001" inputmode="decimal" ${a('m3')} value="${v.m3??''}"></label>
-     <label>Temperatura fuori adesso (°C)<input type="number" step="0.1" ${a('Te')} value="${v.Te??''}"></label>
-     <label>Media fuori dall'ultima lettura (°C), se la sai<input type="number" step="0.1" ${a('TeMed')} value="${v.TeMed??''}"></label>
+     <label>Contatore (m³)<input type="number" step="0.001" inputmode="decimal" ${a('m3')} value="${escH(v.m3)}"></label>
+     <label>Temperatura fuori adesso (°C)<input type="number" step="0.1" ${a('Te')} value="${escH(v.Te)}"></label>
+     <label>Media fuori dall'ultima lettura (°C), se la sai<input type="number" step="0.1" ${a('TeMed')} value="${escH(v.TeMed)}"></label>
      <label class="wide">Nota<input type="text" ${a('nota')} value="${escH(v.nota)}"></label></div>
      <p class="note" style="margin:6px 0 0">Impostazioni da qui in poi: <b>${escH(cfgTesto(v.cfg))}</b> <button class="x" data-gcfg="${v.id}">Aggiorna impostazioni</button> <button class="x" data-delgas="${v.id}">Elimina</button></p></div>`};
   return `<div class="card"><div class="row" style="justify-content:space-between"><h2 style="margin:0">Contatore del gas</h2><button class="pri" data-addgas="1">+ Lettura contatore</button></div>
